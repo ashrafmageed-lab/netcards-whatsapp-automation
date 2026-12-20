@@ -1,6 +1,6 @@
 # NetCards WhatsApp Backend
 
-هذا Backend متوافق مع Cloudflare Workers وCloudflare D1. المرحلة الحالية تدير أحداث WhatsApp والعملاء والجلسات، وتنشئ الطلبات وتحجز الكروت ذريًا، وتؤكد الإصدار الداخلي، وتجهز طابورًا آمنًا لرسائل النص والصورة، وتوفر مراقبة تشغيلية ولوحة Dashboard محمية. لا يتم استدعاء WhatsApp Cloud API فعليًا بعد.
+هذا Backend متوافق مع Cloudflare Workers وCloudflare D1. المرحلة الحالية تدير أحداث WhatsApp والعملاء والجلسات، وتنشئ الطلبات وتحجز الكروت ذريًا، وتؤكد الإصدار الداخلي، وتجهز طابورًا آمنًا لرسائل النص والصورة، وتوفر مراقبة تشغيلية ولوحة Dashboard محمية. تمت إضافة Client مستقل لـWhatsApp Cloud API الرسمي، لكنه غير مربوط بالعامل ولا يُستدعى تلقائيًا بعد.
 
 ## المسارات
 
@@ -24,6 +24,24 @@
 
 التحقق من `X-Hub-Signature-256` إلزامي افتراضيًا. لا يُسمح بالطلبات غير الموقعة إلا عند ضبط `ALLOW_UNSIGNED_WEBHOOKS=true` في بيئة تطوير محلية معزولة، ولا يجوز ضبطه في staging أو production. لا توضع أسرار Meta أو كلمات مرور الكروت في Git أو السجلات، ولم يتم تثبيت Wrangler أو ربط Cloudflare أو WhatsApp فعليًا بعد.
 
+## موصل WhatsApp Cloud API الرسمي
+
+يوجد الموصل في `src/whatsapp_cloud_api.js` ويستخدم نقطة Meta الرسمية:
+
+```text
+POST https://graph.facebook.com/{WHATSAPP_GRAPH_VERSION}/{WHATSAPP_PHONE_NUMBER_ID}/messages
+```
+
+يدعم حاليًا بناء وإرسال رسائل `text` ورسائل `image` باستخدام `id` أو `link` للصورة. يرسل المصادقة عبر `Authorization: Bearer`، ويعيد `providerMessageId` من استجابة Meta. يجب توفير الإعدادات من أسرار البيئة فقط:
+
+- `WHATSAPP_GRAPH_VERSION`، والافتراضي الاختباري الحالي `v25.0` وقابل للتغيير قبل النشر.
+- `WHATSAPP_PHONE_NUMBER_ID`.
+- `WHATSAPP_ACCESS_TOKEN`.
+
+الموصل يصنف أخطاء الشبكة و`408` و`409` و`425` و`429` وأخطاء `5xx` كقابلة لإعادة المحاولة، ويصنف أخطاء المصادقة مثل `401` كغير قابلة لإعادة المحاولة. لا يسجل الـAccess Token ولا يعيده ضمن الخطأ. لا يقوم الموصل بنفسه بتغيير حالة الطابور؛ يظل تسجيل `SENT` أو `FAILED` عبر Lease مسؤولية طبقة العامل بعد اكتمال ربطه واختباراته.
+
+مرجع Meta الرسمي: [إرسال رسائل الخدمة](https://developers.facebook.com/documentation/business-messaging/whatsapp/messages/send-messages) و[Message API](https://developers.facebook.com/documentation/business-messaging/whatsapp/reference/whatsapp-business-phone-number/message-api).
+
 ## الاختبارات
 
-شغّل `npm test` لاختبارات التطبيع والأمان والمسارات والمحادثة والحجز والتأكيد والتحقق من مدخلات الطابور ولوحة العمليات. شغّل `npm run test:concurrency` لاختبار تنافس الحجز والتأكيد، و`npm run test:queue` لاختبار مطالبة رسالة واحدة وتسجيل محاولة واحدة ونتيجة `SENT` تحت التزامن، و`npm run test:retry` لاختبار ثلاث حالات فشل، وانتهاء Lease، ورفض النتائج المتأخرة، ثم النجاح في المحاولة الرابعة. شغّل `npm run test:operations` لاختبار عدادات الرسائل وLeases والمحاولات والفشل على SQLite ببيانات مزروعة، ثم `npm run check` لفحص صياغة ملفات JavaScript.
+شغّل `npm test` لاختبارات التطبيع والأمان والمسارات والمحادثة والحجز والتأكيد والتحقق من مدخلات الطابور ولوحة العمليات وموصل Meta. شغّل `npm run test:concurrency` لاختبار تنافس الحجز والتأكيد، و`npm run test:queue` لاختبار مطالبة رسالة واحدة وتسجيل محاولة واحدة ونتيجة `SENT` تحت التزامن، و`npm run test:retry` لاختبار ثلاث حالات فشل، وانتهاء Lease، ورفض النتائج المتأخرة، ثم النجاح في المحاولة الرابعة. شغّل `npm run test:operations` لاختبار عدادات الرسائل وLeases والمحاولات والفشل على SQLite ببيانات مزروعة، ثم `npm run check` لفحص صياغة ملفات JavaScript.
