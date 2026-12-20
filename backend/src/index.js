@@ -1,5 +1,15 @@
 import { normalizeWebhookEvent } from './whatsapp.js';
 import { sha256Hex, timingSafeEqual, verifyMetaSignature } from './security.js';
+import {
+  SESSION_STATES,
+  categoryMenu,
+  confirmationMessage,
+  isResetCommand,
+  isStartCommand,
+  parseCategorySelection,
+  parsePaymentMethod,
+  paymentMenu,
+} from './conversation.js';
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -23,6 +33,125 @@ function requireAdmin(request, env) {
 
 function now() {
   return new Date().toISOString();
+}
+
+const SESSION_TTL_MS = 30 * 60 * 1000;
+
+function expiresAt(timestamp) {
+  return new Date(Date.parse(timestamp) + SESSION_TTL_MS).toISOString();
+}
+
+async function loadAvailableCategories(env) {
+  const result = await env.DB.prepare(`
+    SELECT c.id, c.name,
+      COALESCE(SUM(CASE WHEN cards.status = 'AVAILABLE' THEN 1 ELSE 0 END), 0) AS available_count
+    FROM categories c
+    LEFT JOIN cards ON cards.category_id = c.id
+    WHERE c.active = 1
+    GROUP BY c.id
+    HAVING available_count > 0
+    ORDER BY c.sort_order ASC, c.id ASC
+  `).all();
+  return result.results;
+}
+
+async function upsertCustomerAndLoadSession(event, env, timestamp) {
+  const customerId = `customer_${crypto.randomUUID()}`;
+  await env.DB.prepare(`
+    INSERT INTO customers(id, provider_user_id, wa_id, display_name, last_seen_at, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(provider_user_id) DO UPDATE SET
+      wa_id = COALESCE(excluded.wa_id, customers.wa_id),
+      display_name = COALESCE(excluded.display_name, customers.display_name),
+      last_seen_at = excluded.last_seen_at,
+      updated_at = excluded.updated_at
+  `).bind(
+    customerId,
+    event.providerUserId,
+    event.waId,
+    event.displayName,
+    timestamp,
+    timestamp,
+    timestamp,
+  ).run();
+
+  const customer = await env.DB.prepare(
+    'SELECT id FROM customers WHERE provider_user_id = ?',
+  ).bind(event.providerUserId).first();
+  if (!customer) throw new Error('customer_upsert_failed');
+
+  const session = await env.DB.prepare(`
+    SELECT customer_id, state, selected_category_id, payment_method_claim, expires_at
+    FROM conversation_sessions WHERE customer_id = ?
+  `).bind(customer.id).first();
+  return { customerId: customer.id, session };
+}
+
+async function saveSession(env, customerId, state, selectedCategoryId, paymentMethodClaim, timestamp) {
+  await env.DB.prepare(`
+    INSERT INTO conversation_sessions(
+      customer_id, state, selected_category_id, payment_method_claim, expires_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(customer_id) DO UPDATE SET
+      state = excluded.state,
+      selected_category_id = excluded.selected_category_id,
+      payment_method_claim = excluded.payment_method_claim,
+      expires_at = excluded.expires_at,
+      updated_at = excluded.updated_at
+  `).bind(
+    customerId,
+    state,
+    selectedCategoryId,
+    paymentMethodClaim,
+    expiresAt(timestamp),
+    timestamp,
+  ).run();
+}
+
+async function processConversation(event, env, timestamp) {
+  if (!event.providerUserId || event.eventType !== 'message.text') return null;
+
+  const { customerId, session } = await upsertCustomerAndLoadSession(event, env, timestamp);
+  const expired = session?.expires_at && Date.parse(session.expires_at) <= Date.parse(timestamp);
+  const state = expired ? SESSION_STATES.START : session?.state ?? SESSION_STATES.START;
+  const text = event.messageText ?? '';
+
+  if (isResetCommand(text)) {
+    await saveSession(env, customerId, SESSION_STATES.START, null, null, timestamp);
+    return { state: SESSION_STATES.START, replyPreview: 'تم إلغاء الجلسة. أرسل «ابدأ» لعرض الفئات.' };
+  }
+
+  if (state === SESSION_STATES.START || isStartCommand(text)) {
+    const categories = await loadAvailableCategories(env);
+    await saveSession(env, customerId, SESSION_STATES.SELECT_CATEGORY, null, null, timestamp);
+    return { state: SESSION_STATES.SELECT_CATEGORY, replyPreview: categoryMenu(categories) };
+  }
+
+  if (state === SESSION_STATES.SELECT_CATEGORY) {
+    const categories = await loadAvailableCategories(env);
+    const selected = parseCategorySelection(text, categories);
+    if (!selected) {
+      return { state, replyPreview: `اختيار غير مفهوم.\n${categoryMenu(categories)}` };
+    }
+    await saveSession(env, customerId, SESSION_STATES.PAYMENT_METHOD, selected.id, null, timestamp);
+    return { state: SESSION_STATES.PAYMENT_METHOD, replyPreview: `اخترت فئة ${selected.name}.\n${paymentMenu()}` };
+  }
+
+  if (state === SESSION_STATES.PAYMENT_METHOD) {
+    const paymentMethod = parsePaymentMethod(text);
+    if (!paymentMethod) return { state, replyPreview: paymentMenu() };
+    const category = await env.DB.prepare('SELECT id, name FROM categories WHERE id = ?')
+      .bind(session.selected_category_id).first();
+    if (!category) {
+      await saveSession(env, customerId, SESSION_STATES.START, null, null, timestamp);
+      return { state: SESSION_STATES.START, replyPreview: 'الفئة لم تعد متاحة. أرسل «ابدأ» للمحاولة من جديد.' };
+    }
+    await saveSession(env, customerId, SESSION_STATES.CONFIRM, category.id, paymentMethod, timestamp);
+    return { state: SESSION_STATES.CONFIRM, replyPreview: confirmationMessage(category, paymentMethod) };
+  }
+
+  await saveSession(env, customerId, SESSION_STATES.START, null, null, timestamp);
+  return { state: SESSION_STATES.START, replyPreview: 'أرسل «ابدأ» لبدء محادثة جديدة.' };
 }
 
 async function verifyWebhook(request, env) {
@@ -70,27 +199,41 @@ async function receiveWebhook(request, env) {
   ).run();
 
   if (result.meta.changes === 0) {
-    await env.DB.prepare(`
-      UPDATE message_events SET last_seen_at = ? WHERE provider_event_id = ?
-    `).bind(timestamp, event.providerEventId).run();
-    return json({ ok: true, duplicate: true });
+    const existing = await env.DB.prepare(
+      'SELECT status FROM message_events WHERE provider_event_id = ?',
+    ).bind(event.providerEventId).first();
+    await env.DB.prepare(
+      'UPDATE message_events SET last_seen_at = ?, status = CASE WHEN status = \'FAILED\' THEN \'PROCESSING\' ELSE status END WHERE provider_event_id = ?',
+    ).bind(timestamp, event.providerEventId).run();
+    if (existing?.status === 'PROCESSED') return json({ ok: true, duplicate: true });
   }
 
-  await env.DB.prepare(`
-    INSERT INTO audit_logs(actor_type, actor_id, action, entity_type, entity_id, details_json, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).bind(
-    'WHATSAPP',
-    event.providerUserId,
-    'WEBHOOK_RECEIVED',
-    'MESSAGE_EVENT',
-    event.providerEventId,
-    JSON.stringify({ eventType: event.eventType }),
-    timestamp,
-  ).run();
+  try {
+    await env.DB.prepare(`
+      INSERT INTO audit_logs(actor_type, actor_id, action, entity_type, entity_id, details_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).bind(
+      'WHATSAPP',
+      event.providerUserId,
+      'WEBHOOK_RECEIVED',
+      'MESSAGE_EVENT',
+      event.providerEventId,
+      JSON.stringify({ eventType: event.eventType }),
+      timestamp,
+    ).run();
 
-  // Phase 1 intentionally records only. No card is claimed and no message is sent.
-  return json({ ok: true, recorded: true });
+    const conversation = await processConversation(event, env, timestamp);
+    await env.DB.prepare(
+      "UPDATE message_events SET status = 'PROCESSED', processed_at = ? WHERE provider_event_id = ?",
+    ).bind(timestamp, event.providerEventId).run();
+    // Phase 2 stores customers/sessions and previews replies only. No card is claimed and no message is sent.
+    return json({ ok: true, recorded: true, conversation });
+  } catch (error) {
+    await env.DB.prepare(
+      "UPDATE message_events SET status = 'FAILED' WHERE provider_event_id = ?",
+    ).bind(event.providerEventId).run();
+    throw error;
+  }
 }
 
 async function listCategories(request, env) {
@@ -127,7 +270,7 @@ export default {
     const url = new URL(request.url);
     try {
       if (request.method === 'GET' && url.pathname === '/health') {
-        return json({ ok: true, service: 'netcards-backend', phase: 'phase-1-record-only' });
+        return json({ ok: true, service: 'netcards-backend', phase: 'phase-2-conversation-record-only' });
       }
       if (request.method === 'GET' && url.pathname === '/webhooks/whatsapp') {
         return verifyWebhook(request, env);
@@ -149,4 +292,11 @@ export default {
   },
 };
 
-export { listCategories, listInventory, normalizeWebhookEvent, sha256Hex, verifyMetaSignature };
+export {
+  listCategories,
+  listInventory,
+  normalizeWebhookEvent,
+  processConversation,
+  sha256Hex,
+  verifyMetaSignature,
+};

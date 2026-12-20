@@ -17,6 +17,7 @@ test('normalizes an incoming message with stable provider event id', async () =>
   assert.equal(event.providerEventId, 'message:wamid.test-1');
   assert.equal(event.eventType, 'message.text');
   assert.equal(event.providerUserId, '201000000000');
+  assert.equal(event.messageText, 'ابدأ');
 });
 
 test('same webhook payload receives the same event id', async () => {
@@ -39,13 +40,13 @@ test('Meta signature validation accepts a valid signature and rejects a bad one'
   assert.equal(await verifyMetaSignature(raw, 'sha256=bad', 'test-secret'), false);
 });
 
-test('health endpoint is public and reports phase one record-only mode', async () => {
+test('health endpoint is public and reports phase two conversation record-only mode', async () => {
   const response = await worker.fetch(new Request('https://example.test/health'), {});
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), {
     ok: true,
     service: 'netcards-backend',
-    phase: 'phase-1-record-only',
+    phase: 'phase-2-conversation-record-only',
   });
 });
 

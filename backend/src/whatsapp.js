@@ -24,5 +24,6 @@ export async function normalizeWebhookEvent(payload) {
     providerUserId: message?.from_user_id ?? message?.from ?? null,
     waId: message?.from ?? null,
     displayName: value.contacts?.[0]?.profile?.name ?? null,
+    messageText: message?.type === 'text' ? message.text?.body ?? '' : null,
   };
 }
