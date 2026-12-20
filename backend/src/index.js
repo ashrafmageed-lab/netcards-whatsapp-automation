@@ -12,6 +12,12 @@ import {
 } from './conversation.js';
 import { confirmOrder, reserveCard } from './orders.js';
 import { claimOutboundMessage, recordOutboundResult } from './outbound.js';
+import {
+  getOperationsSummary,
+  listOperationsAttempts,
+  listOperationsMessages,
+} from './operations.js';
+import { operationsDashboardHtml } from './operations_dashboard.js';
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -341,12 +347,42 @@ async function recordOutbound(request, env) {
   return json({ ok: true, status: result.status });
 }
 
+async function operationsSummary(request, env) {
+  if (!requireAdmin(request, env)) return unauthorized();
+  return json(await getOperationsSummary(env, now()));
+}
+
+async function operationsMessages(request, env) {
+  if (!requireAdmin(request, env)) return unauthorized();
+  const params = new URL(request.url).searchParams;
+  return json(await listOperationsMessages(env, {
+    limit: params.get('limit'),
+    status: params.get('status'),
+    kind: params.get('kind'),
+  }));
+}
+
+async function operationsAttempts(request, env) {
+  if (!requireAdmin(request, env)) return unauthorized();
+  const params = new URL(request.url).searchParams;
+  return json(await listOperationsAttempts(env, {
+    limit: params.get('limit'),
+    status: params.get('status'),
+  }));
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     try {
       if (request.method === 'GET' && url.pathname === '/health') {
-        return json({ ok: true, service: 'netcards-backend', phase: 'phase-5-outbound-queue' });
+        return json({ ok: true, service: 'netcards-backend', phase: 'phase-6-operations-dashboard' });
+      }
+      if (request.method === 'GET' && url.pathname === '/admin/operations') {
+        return new Response(operationsDashboardHtml(), {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
       }
       if (request.method === 'GET' && url.pathname === '/webhooks/whatsapp') {
         return verifyWebhook(request, env);
@@ -372,6 +408,15 @@ export default {
       if (request.method === 'POST' && url.pathname === '/api/admin/outbound/result') {
         return recordOutbound(request, env);
       }
+      if (request.method === 'GET' && url.pathname === '/api/admin/operations/summary') {
+        return operationsSummary(request, env);
+      }
+      if (request.method === 'GET' && url.pathname === '/api/admin/operations/messages') {
+        return operationsMessages(request, env);
+      }
+      if (request.method === 'GET' && url.pathname === '/api/admin/operations/attempts') {
+        return operationsAttempts(request, env);
+      }
       return json({ error: 'not found' }, 404);
     } catch (error) {
       console.error('request_failed', error instanceof Error ? error.message : 'unknown');
@@ -391,6 +436,9 @@ export {
   claimOutboundMessage,
   recordOutbound,
   recordOutboundResult,
+  operationsSummary,
+  operationsMessages,
+  operationsAttempts,
   reserveOrder,
   reserveCard,
   sha256Hex,

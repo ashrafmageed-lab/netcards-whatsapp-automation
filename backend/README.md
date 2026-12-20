@@ -1,10 +1,14 @@
 # NetCards WhatsApp Backend
 
-هذا Backend متوافق مع Cloudflare Workers وCloudflare D1. المرحلة الحالية تدير أحداث WhatsApp والعملاء والجلسات، وتنشئ الطلبات وتحجز الكروت ذريًا، وتؤكد الإصدار الداخلي، وتجهز طابورًا آمنًا لرسائل النص والصورة. لا يتم استدعاء WhatsApp Cloud API فعليًا بعد.
+هذا Backend متوافق مع Cloudflare Workers وCloudflare D1. المرحلة الحالية تدير أحداث WhatsApp والعملاء والجلسات، وتنشئ الطلبات وتحجز الكروت ذريًا، وتؤكد الإصدار الداخلي، وتجهز طابورًا آمنًا لرسائل النص والصورة، وتوفر مراقبة تشغيلية ولوحة Dashboard محمية. لا يتم استدعاء WhatsApp Cloud API فعليًا بعد.
 
 ## المسارات
 
 يقدم `GET /health` فحص الخدمة، و`GET /webhooks/whatsapp` للتحقق من Meta، و`POST /webhooks/whatsapp` لتسجيل الحدث ومنع التكرار وتحديث العميل والجلسة. كما يقدم `GET /api/admin/categories` و`GET /api/admin/inventory` للقراءة الإدارية، و`POST /api/admin/orders/reserve` للحجز، و`POST /api/admin/orders/confirm` للتأكيد، و`POST /api/admin/outbound/claim` لمطالبة رسالة، و`POST /api/admin/outbound/result` لتسجيل نتيجة المحاولة. جميع مسارات الإدارة تتطلب Bearer Secret.
+
+## المراقبة ولوحة العمليات
+
+تتوفر صفحة `GET /admin/operations` كواجهة HTML عربية RTL لا تتضمن أي Secret أو Token، وتطلب من المشغّل Bearer Secret محليًا في المتصفح ثم تستدعي الواجهات المحمية. توفر `GET /api/admin/operations/summary` مؤشرات الطابور والمحاولات والطلبات وآخر حالات الفشل، بينما توفر `GET /api/admin/operations/messages` قائمة الرسائل مع مرشحي `status` و`kind`، وتوفر `GET /api/admin/operations/attempts` سجل المحاولات مع مرشح `status`. جميع بيانات التشغيل لا تُعرض دون Bearer Secret، ولا تُعاد قيمة `lease_token` في نتائج الرسائل.
 
 ## طابور النص والصورة
 
@@ -22,4 +26,4 @@
 
 ## الاختبارات
 
-شغّل `npm test` لاختبارات التطبيع والأمان والمسارات والمحادثة والحجز والتأكيد والتحقق من مدخلات الطابور. شغّل `npm run test:concurrency` لاختبار تنافس الحجز والتأكيد، و`npm run test:queue` لاختبار مطالبة رسالة واحدة وتسجيل محاولة واحدة ونتيجة `SENT` تحت التزامن، و`npm run test:retry` لاختبار ثلاث حالات فشل، وانتهاء Lease، ورفض النتائج المتأخرة، ثم النجاح في المحاولة الرابعة. شغّل `npm run check` لفحص صياغة ملفات JavaScript.
+شغّل `npm test` لاختبارات التطبيع والأمان والمسارات والمحادثة والحجز والتأكيد والتحقق من مدخلات الطابور ولوحة العمليات. شغّل `npm run test:concurrency` لاختبار تنافس الحجز والتأكيد، و`npm run test:queue` لاختبار مطالبة رسالة واحدة وتسجيل محاولة واحدة ونتيجة `SENT` تحت التزامن، و`npm run test:retry` لاختبار ثلاث حالات فشل، وانتهاء Lease، ورفض النتائج المتأخرة، ثم النجاح في المحاولة الرابعة. شغّل `npm run test:operations` لاختبار عدادات الرسائل وLeases والمحاولات والفشل على SQLite ببيانات مزروعة، ثم `npm run check` لفحص صياغة ملفات JavaScript.
