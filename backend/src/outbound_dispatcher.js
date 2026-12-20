@@ -1,0 +1,82 @@
+import { claimOutboundMessage, recordOutboundResult } from './outbound.js';
+
+function requiredString(value, name) {
+  if (typeof value !== 'string' || value.trim() === '') throw new Error(`${name}_required`);
+  return value.trim();
+}
+
+export function buildProviderInput(message, content = {}) {
+  if (!message || typeof message !== 'object') throw new Error('message_required');
+  const recipient = requiredString(message.recipient_provider_user_id, 'recipient');
+  if (message.kind === 'CUSTOMER_TEXT' || message.kind === 'ADMIN_NOTIFICATION') {
+    return {
+      kind: 'text',
+      recipient,
+      body: requiredString(content.body, 'text_body'),
+      previewUrl: content.previewUrl === true,
+    };
+  }
+  if (message.kind === 'CUSTOMER_IMAGE') {
+    const image = {
+      kind: 'image',
+      recipient,
+      id: content.id,
+      link: content.link,
+    };
+    if (content.caption !== undefined) image.caption = content.caption;
+    return image;
+  }
+  throw new Error('unsupported_outbound_kind');
+}
+
+function providerErrorCode(error) {
+  if (error?.providerCode !== null && error?.providerCode !== undefined) {
+    return `META_${error.providerCode}`;
+  }
+  if (error?.status) return `HTTP_${error.status}`;
+  return 'PROVIDER_ERROR';
+}
+
+export async function dispatchOutboundMessage({
+  input,
+  env,
+  client,
+  content,
+  timestamp,
+  claim = claimOutboundMessage,
+  recordResult = recordOutboundResult,
+}) {
+  if (env?.WHATSAPP_SEND_ENABLED !== 'true') {
+    return { kind: 'disabled', reason: 'whatsapp_send_disabled' };
+  }
+  if (!client || typeof client.sendText !== 'function' || typeof client.sendImage !== 'function') {
+    throw new Error('whatsapp_client_required');
+  }
+
+  const claimed = await claim(input, env, timestamp);
+  if (claimed.kind !== 'claimed') return claimed;
+
+  const message = claimed.message;
+  try {
+    const providerInput = buildProviderInput(message, content);
+    const result = providerInput.kind === 'text'
+      ? await client.sendText(providerInput)
+      : await client.sendImage(providerInput);
+    const recorded = await recordResult({
+      outboundMessageId: message.id,
+      leaseToken: message.lease_token,
+      status: 'SENT',
+      providerMessageId: result.providerMessageId,
+    }, env, timestamp);
+    return { kind: 'sent', providerMessageId: result.providerMessageId, recorded };
+  } catch (error) {
+    const recorded = await recordResult({
+      outboundMessageId: message.id,
+      leaseToken: message.lease_token,
+      status: 'FAILED',
+      errorCode: providerErrorCode(error),
+      errorMessage: error?.message,
+    }, env, timestamp);
+    return { kind: 'failed', recorded };
+  }
+}

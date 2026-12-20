@@ -40,8 +40,10 @@ POST https://graph.facebook.com/{WHATSAPP_GRAPH_VERSION}/{WHATSAPP_PHONE_NUMBER_
 
 الموصل يصنف أخطاء الشبكة و`408` و`409` و`425` و`429` وأخطاء `5xx` كقابلة لإعادة المحاولة، ويصنف أخطاء المصادقة مثل `401` كغير قابلة لإعادة المحاولة. لا يسجل الـAccess Token ولا يعيده ضمن الخطأ. لا يقوم الموصل بنفسه بتغيير حالة الطابور؛ يظل تسجيل `SENT` أو `FAILED` عبر Lease مسؤولية طبقة العامل بعد اكتمال ربطه واختباراته.
 
+توجد طبقة الربط في `src/outbound_dispatcher.js`. لا تعمل إلا عند ضبط `WHATSAPP_SEND_ENABLED=true` صراحة، وتعيد `disabled` ولا تطالب الرسالة عندما تكون القيمة غير مفعلة. عند التفعيل، تطالب الرسالة، تستدعي Client المناسب حسب النوع، ثم تسجل `SENT` أو `FAILED` باستخدام نفس الـLease. محتوى الرسالة يُمرر إلى العامل من Composer موثوق ولا يُخزن في `outbound_messages`؛ لذلك لا يجوز تمرير كلمة مرور الكارت إلى الطابور أو السجلات. هذه الطبقة ليست مسار HTTP ولا Trigger تلقائيًا بعد.
+
 مرجع Meta الرسمي: [إرسال رسائل الخدمة](https://developers.facebook.com/documentation/business-messaging/whatsapp/messages/send-messages) و[Message API](https://developers.facebook.com/documentation/business-messaging/whatsapp/reference/whatsapp-business-phone-number/message-api).
 
 ## الاختبارات
 
-شغّل `npm test` لاختبارات التطبيع والأمان والمسارات والمحادثة والحجز والتأكيد والتحقق من مدخلات الطابور ولوحة العمليات وموصل Meta. شغّل `npm run test:concurrency` لاختبار تنافس الحجز والتأكيد، و`npm run test:queue` لاختبار مطالبة رسالة واحدة وتسجيل محاولة واحدة ونتيجة `SENT` تحت التزامن، و`npm run test:retry` لاختبار ثلاث حالات فشل، وانتهاء Lease، ورفض النتائج المتأخرة، ثم النجاح في المحاولة الرابعة. شغّل `npm run test:operations` لاختبار عدادات الرسائل وLeases والمحاولات والفشل على SQLite ببيانات مزروعة، ثم `npm run check` لفحص صياغة ملفات JavaScript.
+شغّل `npm test` لاختبارات التطبيع والأمان والمسارات والمحادثة والحجز والتأكيد والتحقق من مدخلات الطابور ولوحة العمليات وموصل Meta وAdapter العامل. شغّل `npm run test:concurrency` لاختبار تنافس الحجز والتأكيد، و`npm run test:queue` لاختبار مطالبة رسالة واحدة وتسجيل محاولة واحدة ونتيجة `SENT` تحت التزامن، و`npm run test:retry` لاختبار ثلاث حالات فشل، وانتهاء Lease، ورفض النتائج المتأخرة، ثم النجاح في المحاولة الرابعة. شغّل `npm run test:operations` لاختبار عدادات الرسائل وLeases والمحاولات والفشل على SQLite ببيانات مزروعة، ثم `npm run check` لفحص صياغة ملفات JavaScript.
