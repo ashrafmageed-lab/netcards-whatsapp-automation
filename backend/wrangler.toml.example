@@ -1,0 +1,15 @@
+name = "netcards-whatsapp-backend-staging"
+main = "src/index.js"
+compatibility_date = "2026-12-20"
+
+[vars]
+# Never put real secrets here. Configure secrets with Wrangler or the deployment provider.
+# ADMIN_API_SECRET = "set-as-secret"
+# WHATSAPP_VERIFY_TOKEN = "set-as-secret"
+# WHATSAPP_APP_SECRET = "set-as-secret"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "netcards-staging"
+database_id = "replace-with-cloudflare-d1-id"
+migrations_dir = "migrations"
