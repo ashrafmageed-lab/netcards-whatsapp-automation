@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateReservationInput } from '../src/orders.js';
+import { validateConfirmationInput, validateReservationInput } from '../src/orders.js';
 
 const valid = {
   customerId: 'customer-1',
@@ -22,4 +22,10 @@ test('rejects missing identifiers and unsupported payment declarations', () => {
 test('does not accept a payment claim as proof of payment', () => {
   assert.equal(validateReservationInput({ ...valid, paymentMethodClaim: 'CASH' }).ok, true);
   assert.equal(validateReservationInput({ ...valid, paymentMethodClaim: 'PAID' }).ok, false);
+});
+
+test('confirmation requires an order identifier', () => {
+  assert.deepEqual(validateConfirmationInput({ orderId: 'order-1' }), { ok: true });
+  assert.equal(validateConfirmationInput({ orderId: '' }).error, 'invalid_order_id');
+  assert.equal(validateConfirmationInput({}).ok, false);
 });

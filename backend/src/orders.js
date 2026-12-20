@@ -88,3 +88,73 @@ export async function reserveCard(input, env, timestamp = new Date().toISOString
   if (!order) throw new Error('reservation_order_not_found_after_commit');
   return { kind: 'created', order };
 }
+
+export function validateConfirmationInput(input) {
+  if (typeof input?.orderId !== 'string' || input.orderId.trim() === '') {
+    return { ok: false, error: 'invalid_order_id' };
+  }
+  return { ok: true };
+}
+
+export async function confirmOrder(input, env, timestamp = new Date().toISOString()) {
+  const validation = validateConfirmationInput(input);
+  if (!validation.ok) return { kind: 'invalid', error: validation.error };
+
+  const existing = await env.DB.prepare(`
+    SELECT id, customer_id, category_id, card_id, payment_method_claim, status, created_at, updated_at
+    FROM orders WHERE id = ?
+  `).bind(input.orderId).first();
+  if (!existing) return { kind: 'not_found' };
+  if (existing.status === 'ISSUED') return { kind: 'already_issued', order: existing };
+  if (existing.status !== 'CREATED') return { kind: 'invalid_transition', order: existing };
+
+  const issueCard = env.DB.prepare(`
+    UPDATE cards
+    SET status = 'ISSUED', issued_at = ?, updated_at = ?
+    WHERE id = (
+      SELECT card_id FROM orders
+      WHERE id = ? AND status = 'CREATED'
+    )
+    AND status = 'RESERVED'
+    AND order_id = ?
+  `).bind(timestamp, timestamp, input.orderId, input.orderId);
+
+  const issueOrder = env.DB.prepare(`
+    UPDATE orders
+    SET status = 'ISSUED', updated_at = ?
+    WHERE id = ? AND status = 'CREATED'
+      AND card_id = (
+        SELECT id FROM cards WHERE order_id = ? AND status = 'ISSUED'
+      )
+  `).bind(timestamp, input.orderId, input.orderId);
+
+  const audit = env.DB.prepare(`
+    INSERT INTO audit_logs(actor_type, actor_id, action, entity_type, entity_id, details_json, created_at)
+    SELECT 'ADMIN', 'order-confirmation', 'ORDER_ISSUED', 'ORDER', id,
+      json_object('cardId', card_id, 'status', status), ?
+    FROM orders WHERE id = ? AND status = 'ISSUED'
+  `).bind(timestamp, input.orderId);
+
+  const completeSession = env.DB.prepare(`
+    UPDATE conversation_sessions
+    SET state = 'COMPLETED', updated_at = ?
+    WHERE customer_id = (
+      SELECT customer_id FROM orders WHERE id = ? AND status = 'ISSUED'
+    )
+    AND state = 'CONFIRM'
+  `).bind(timestamp, input.orderId);
+
+  const batchResults = await env.DB.batch([issueCard, issueOrder, audit, completeSession]);
+  const cardChanged = Number(batchResults?.[0]?.meta?.changes ?? 0);
+  const orderChanged = Number(batchResults?.[1]?.meta?.changes ?? 0);
+  if (cardChanged !== 1 || orderChanged !== 1) {
+    return { kind: 'invalid_transition', order: existing };
+  }
+
+  const order = await env.DB.prepare(`
+    SELECT id, customer_id, category_id, card_id, payment_method_claim, status, created_at, updated_at
+    FROM orders WHERE id = ?
+  `).bind(input.orderId).first();
+  if (!order) throw new Error('issued_order_not_found_after_commit');
+  return { kind: 'confirmed', order };
+}

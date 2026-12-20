@@ -68,4 +68,52 @@ with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
     assert sum(updated == 1 and inserted == 1 for updated, inserted in results) == 3
     check.close()
 
-print('reservation_concurrency_ok 3 unique cards claimed by 8 concurrent requests')
+    confirm_barrier = threading.Barrier(8)
+    confirm_results = []
+    confirm_lock = threading.Lock()
+    target_order = sqlite3.connect(path).execute(
+        "SELECT id FROM orders ORDER BY id LIMIT 1"
+    ).fetchone()[0]
+
+    def confirm(index):
+        conn = sqlite3.connect(path, timeout=10, isolation_level=None)
+        try:
+            confirm_barrier.wait()
+            conn.execute('BEGIN IMMEDIATE')
+            timestamp = f'2026-02-02T00:00:{index:02d}Z'
+            card_changed = conn.execute(
+                """UPDATE cards SET status='ISSUED', issued_at=?, updated_at=?
+                   WHERE id=(SELECT card_id FROM orders WHERE id=? AND status='CREATED')
+                     AND status='RESERVED' AND order_id=?""",
+                (timestamp, timestamp, target_order, target_order),
+            ).rowcount
+            order_changed = conn.execute(
+                """UPDATE orders SET status='ISSUED', updated_at=?
+                   WHERE id=? AND status='CREATED'
+                     AND card_id=(SELECT id FROM cards WHERE order_id=? AND status='ISSUED')""",
+                (timestamp, target_order, target_order),
+            ).rowcount
+            conn.commit()
+            with confirm_lock:
+                confirm_results.append((card_changed, order_changed))
+        finally:
+            conn.close()
+
+    confirm_threads = [threading.Thread(target=confirm, args=(index,)) for index in range(8)]
+    for thread in confirm_threads:
+        thread.start()
+    for thread in confirm_threads:
+        thread.join()
+
+    check = sqlite3.connect(path)
+    issued = check.execute(
+        "SELECT COUNT(*) FROM orders WHERE id=? AND status='ISSUED'", (target_order,)
+    ).fetchone()[0]
+    issued_card = check.execute(
+        "SELECT COUNT(*) FROM cards WHERE order_id=? AND status='ISSUED'", (target_order,)
+    ).fetchone()[0]
+    assert issued == issued_card == 1, (issued, issued_card, confirm_results)
+    assert sum(card == 1 and order == 1 for card, order in confirm_results) == 1
+    check.close()
+
+print('reservation_and_confirmation_concurrency_ok')

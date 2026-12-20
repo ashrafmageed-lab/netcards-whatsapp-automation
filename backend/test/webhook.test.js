@@ -40,13 +40,13 @@ test('Meta signature validation accepts a valid signature and rejects a bad one'
   assert.equal(await verifyMetaSignature(raw, 'sha256=bad', 'test-secret'), false);
 });
 
-test('health endpoint is public and reports phase three atomic reservation mode', async () => {
+test('health endpoint is public and reports phase four issue confirmation mode', async () => {
   const response = await worker.fetch(new Request('https://example.test/health'), {});
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), {
     ok: true,
     service: 'netcards-backend',
-    phase: 'phase-3-atomic-reservation',
+    phase: 'phase-4-issue-confirmation',
   });
 });
 
@@ -67,6 +67,16 @@ test('admin endpoints require a bearer secret and unknown routes return 404', as
     env,
   );
   assert.equal(unauthorizedReservation.status, 401);
+
+  const unauthorizedConfirmation = await worker.fetch(
+    new Request('https://example.test/api/admin/orders/confirm', {
+      method: 'POST',
+      body: JSON.stringify({ orderId: 'order-1' }),
+      headers: { 'content-type': 'application/json' },
+    }),
+    env,
+  );
+  assert.equal(unauthorizedConfirmation.status, 401);
 
   const notFoundResponse = await worker.fetch(
     new Request('https://example.test/not-found'),
