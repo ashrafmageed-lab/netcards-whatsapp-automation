@@ -42,8 +42,16 @@ POST https://graph.facebook.com/{WHATSAPP_GRAPH_VERSION}/{WHATSAPP_PHONE_NUMBER_
 
 توجد طبقة الربط في `src/outbound_dispatcher.js`. لا تعمل إلا عند ضبط `WHATSAPP_SEND_ENABLED=true` صراحة، وتعيد `disabled` ولا تطالب الرسالة عندما تكون القيمة غير مفعلة. عند التفعيل، تطالب الرسالة، تستدعي Client المناسب حسب النوع، ثم تسجل `SENT` أو `FAILED` باستخدام نفس الـLease. محتوى الرسالة يُمرر إلى العامل من Composer موثوق ولا يُخزن في `outbound_messages`؛ لذلك لا يجوز تمرير كلمة مرور الكارت إلى الطابور أو السجلات. هذه الطبقة ليست مسار HTTP ولا Trigger تلقائيًا بعد.
 
+## إدارة الأسرار وبيئات التشغيل
+
+توجد قواعد التحقق في `src/runtime_config.js`. يحدد `APP_ENV` البيئة الحالية، والقيم المسموحة هي `development` و`staging` و`production`. إذا لم يُضبط `APP_ENV` فالقيمة الافتراضية هي `development`. الإرسال معطل افتراضيًا ولا يُسمح بتفعيله إلا عبر `WHATSAPP_SEND_ENABLED=true`.
+
+في `development` يمكن استخدام `ALLOW_UNSIGNED_WEBHOOKS=true` محليًا فقط. يمنع التحقق هذه القيمة خارج development. في `staging` و`production` يجب توفير `ADMIN_API_SECRET` و`WHATSAPP_APP_SECRET` و`WHATSAPP_VERIFY_TOKEN`. عند تفعيل الإرسال يجب أيضًا توفير `WHATSAPP_PHONE_NUMBER_ID` و`WHATSAPP_ACCESS_TOKEN`. لا تُعرض قيم الأسرار من `publicRuntimeConfig`؛ تُعرض مؤشرات Boolean فقط عن كون الإعداد موجودًا.
+
+تُحفظ الأسرار في Secret Store الخاص ببيئة التشغيل، مثل Cloudflare Worker Secrets عند النشر، ولا تُحفظ في Git أو APK أو Dashboard أو Query Parameters. لا يوجد ملف `.env` حقيقي ملتزم بالمستودع، ولا توجد أسرار حقيقية في بيئة الاختبار الحالية.
+
 مرجع Meta الرسمي: [إرسال رسائل الخدمة](https://developers.facebook.com/documentation/business-messaging/whatsapp/messages/send-messages) و[Message API](https://developers.facebook.com/documentation/business-messaging/whatsapp/reference/whatsapp-business-phone-number/message-api).
 
 ## الاختبارات
 
-شغّل `npm test` لاختبارات التطبيع والأمان والمسارات والمحادثة والحجز والتأكيد والتحقق من مدخلات الطابور ولوحة العمليات وموصل Meta وAdapter العامل. شغّل `npm run test:concurrency` لاختبار تنافس الحجز والتأكيد، و`npm run test:queue` لاختبار مطالبة رسالة واحدة وتسجيل محاولة واحدة ونتيجة `SENT` تحت التزامن، و`npm run test:retry` لاختبار ثلاث حالات فشل، وانتهاء Lease، ورفض النتائج المتأخرة، ثم النجاح في المحاولة الرابعة. شغّل `npm run test:operations` لاختبار عدادات الرسائل وLeases والمحاولات والفشل على SQLite ببيانات مزروعة، ثم `npm run check` لفحص صياغة ملفات JavaScript.
+شغّل `npm test` لاختبارات التطبيع والأمان والمسارات والمحادثة والحجز والتأكيد والتحقق من مدخلات الطابور ولوحة العمليات وموصل Meta وAdapter العامل وإعدادات البيئات. شغّل `npm run test:concurrency` لاختبار تنافس الحجز والتأكيد، و`npm run test:queue` لاختبار مطالبة رسالة واحدة وتسجيل محاولة واحدة ونتيجة `SENT` تحت التزامن، و`npm run test:retry` لاختبار ثلاث حالات فشل، وانتهاء Lease، ورفض النتائج المتأخرة، ثم النجاح في المحاولة الرابعة. شغّل `npm run test:operations` لاختبار عدادات الرسائل وLeases والمحاولات والفشل على SQLite ببيانات مزروعة، ثم `npm run check` لفحص صياغة ملفات JavaScript.
