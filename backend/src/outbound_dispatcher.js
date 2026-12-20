@@ -40,9 +40,10 @@ function providerErrorCode(error) {
 export async function dispatchOutboundMessage({
   input,
   env,
-  client,
-  content,
-  timestamp,
+    client,
+    content,
+    composeContent,
+    timestamp,
   claim = claimOutboundMessage,
   recordResult = recordOutboundResult,
 }) {
@@ -58,7 +59,10 @@ export async function dispatchOutboundMessage({
 
   const message = claimed.message;
   try {
-    const providerInput = buildProviderInput(message, content);
+    const resolvedContent = typeof composeContent === 'function'
+      ? await composeContent({ message, env })
+      : content;
+    const providerInput = buildProviderInput(message, resolvedContent);
     const result = providerInput.kind === 'text'
       ? await client.sendText(providerInput)
       : await client.sendImage(providerInput);

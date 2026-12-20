@@ -18,9 +18,11 @@
 
 بعد تنفيذ الإرسال خارج هذا Backend، يسجل العامل النتيجة عبر `/api/admin/outbound/result` باستخدام الـLease نفسه. النتيجة `SENT` تتطلب `providerMessageId`، والنتيجة `FAILED` تحفظ رمز الخطأ ورسالة محدودة الطول وتترك الرسالة قابلة لإعادة المطالبة. عند انتهاء Lease دون نتيجة، يحول العامل التالي المحاولة القديمة تلقائيًا إلى `FAILED/LEASE_EXPIRED` قبل إنشاء محاولة جديدة. الـLease القديم أو المحاولة المكتملة يعيدان `409` ولا يسمحان بتحديث الحالة مرة أخرى.
 
-## الحالات والاعتمادية
+## حالات التسليم والاعتمادية
 
 يظل فشل الإرسال ظاهرًا في `outbound_messages.status` ولا يعيد الكارت تلقائيًا إلى المخزون. عملية التأكيد والحالتان `SENT` و`FAILED` منفصلة عن استدعاء Meta، لذلك لا يوجد استدعاء خارجي داخل معاملة قاعدة البيانات. لا يتم الإرسال الفعلي أو فك تشفير كلمة المرور في هذه المرحلة.
+
+يعالج `POST /webhooks/whatsapp` حالات Meta الرسمية `sent` و`delivered` و`read` و`failed` بعد التحقق من التوقيع وتسجيل الحدث. يطابق المعالج الحالة عبر `provider_message_id`، ويطبق انتقالات monotonic تمنع رجوع `READ` إلى حالة أقدم أو رجوع `DELIVERED` إلى `SENT`. التكرار idempotent، والحالة الفاشلة لا تعيد الكارت تلقائيًا إلى المخزون. Webhook لحالة غير معروفة أو رسالة غير موجودة يُسجل بأمان دون إنشاء محادثة.
 
 التحقق من `X-Hub-Signature-256` إلزامي افتراضيًا. لا يُسمح بالطلبات غير الموقعة إلا عند ضبط `ALLOW_UNSIGNED_WEBHOOKS=true` في بيئة تطوير محلية معزولة، ولا يجوز ضبطه في staging أو production. لا توضع أسرار Meta أو كلمات مرور الكروت في Git أو السجلات، ولم يتم تثبيت Wrangler أو ربط Cloudflare أو WhatsApp فعليًا بعد.
 
@@ -50,8 +52,20 @@ POST https://graph.facebook.com/{WHATSAPP_GRAPH_VERSION}/{WHATSAPP_PHONE_NUMBER_
 
 تُحفظ الأسرار في Secret Store الخاص ببيئة التشغيل، مثل Cloudflare Worker Secrets عند النشر، ولا تُحفظ في Git أو APK أو Dashboard أو Query Parameters. لا يوجد ملف `.env` حقيقي ملتزم بالمستودع، ولا توجد أسرار حقيقية في بيئة الاختبار الحالية.
 
+## حماية بيانات الكارت وComposer الرسائل
+
+يوجد Composer بيانات الكارت في `src/card_delivery.js`. لا يقرأ الكارت إلا بعد ربط الرسالة بالطلب والكارت والتحقق من أن الرسالة `PENDING` والطلب والكارت في حالة `ISSUED`. يعتمد فك التشفير على دالة `decryptCardPassword` محقونة من Secret Manager؛ لم يتم افتراض صيغة تشفير جديدة ولم يتم تخزين النص الصريح.
+
+ينتج Composer نص الرسالة في الذاكرة فقط، ولا يعيد `password_ciphertext` أو يسجله. يستدعي `outbound_dispatcher.js` الـComposer بعد امتلاك الـLease، وليس قبل المطالبة. فشل فك التشفير يتحول إلى خطأ ثابت `card_password_decryption_failed` دون تمرير تفاصيل مزود الأسرار. لا تزال آلية Secret Manager الفعلية وComposer صورة الكارت خارج هذه الخطوة.
+
+## نافذة خدمة WhatsApp والقوالب
+
+توجد السياسة في `src/whatsapp_delivery_policy.js`. إذا كان آخر نشاط للعميل منذ أقل من 24 ساعة، تعيد السياسة `mode: service` للسماح برسالة خدمة حرة. عند انتهاء النافذة، تشترط اسم Template معتمدًا ورمز لغة صالحًا، وتعـيد `mode: template`. لا تعتمد السياسة على حالة `SENT` ولا تفتح النافذة من تلقاء نفسها؛ مصدر `lastCustomerActivityAt` يجب أن يكون حدثًا واردًا موثقًا من WhatsApp.
+
+يدعم Client الرسمي `sendTemplate` ويبني Payload من النوع `template` مع `name` و`language` وBody parameters النصية. هذه الإضافة لا تستدعي Meta تلقائيًا ولا تتجاوز موافقة Meta على القالب، ولا يزال ربطها بعامل الإنتاج مؤجلًا.
+
 مرجع Meta الرسمي: [إرسال رسائل الخدمة](https://developers.facebook.com/documentation/business-messaging/whatsapp/messages/send-messages) و[Message API](https://developers.facebook.com/documentation/business-messaging/whatsapp/reference/whatsapp-business-phone-number/message-api).
 
 ## الاختبارات
 
-شغّل `npm test` لاختبارات التطبيع والأمان والمسارات والمحادثة والحجز والتأكيد والتحقق من مدخلات الطابور ولوحة العمليات وموصل Meta وAdapter العامل وإعدادات البيئات. شغّل `npm run test:concurrency` لاختبار تنافس الحجز والتأكيد، و`npm run test:queue` لاختبار مطالبة رسالة واحدة وتسجيل محاولة واحدة ونتيجة `SENT` تحت التزامن، و`npm run test:retry` لاختبار ثلاث حالات فشل، وانتهاء Lease، ورفض النتائج المتأخرة، ثم النجاح في المحاولة الرابعة. شغّل `npm run test:operations` لاختبار عدادات الرسائل وLeases والمحاولات والفشل على SQLite ببيانات مزروعة، ثم `npm run check` لفحص صياغة ملفات JavaScript.
+شغّل `npm test` لاختبارات التطبيع والأمان والمسارات والمحادثة والحجز والتأكيد والتحقق من مدخلات الطابور ولوحة العمليات وموصل Meta وAdapter العامل وإعدادات البيئات وComposer بيانات الكارت وسياسة نافذة الخدمة والقوالب وحالات التسليم الرسمية. شغّل `npm run test:concurrency` لاختبار تنافس الحجز والتأكيد، و`npm run test:queue` لاختبار مطالبة رسالة واحدة وتسجيل محاولة واحدة ونتيجة `SENT` تحت التزامن، و`npm run test:retry` لاختبار ثلاث حالات فشل، وانتهاء Lease، ورفض النتائج المتأخرة، ثم النجاح في المحاولة الرابعة. شغّل `npm run test:operations` لاختبار عدادات الرسائل وLeases والمحاولات والفشل على SQLite ببيانات مزروعة، ثم `npm run check` لفحص صياغة ملفات JavaScript.

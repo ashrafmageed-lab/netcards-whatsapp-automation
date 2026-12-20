@@ -1,3 +1,5 @@
+import { buildTemplatePayload } from './whatsapp_delivery_policy.js';
+
 const DEFAULT_GRAPH_VERSION = 'v25.0';
 const MAX_ERROR_MESSAGE_LENGTH = 500;
 
@@ -116,6 +118,8 @@ export function buildImagePayload({ recipient, id, link, caption }) {
   return payload;
 }
 
+export { buildTemplatePayload };
+
 export function createWhatsAppCloudApiClient(env, fetchImpl = globalThis.fetch) {
   const config = normalizeConfig(env);
   if (typeof fetchImpl !== 'function') throw new Error('fetch_required');
@@ -163,6 +167,9 @@ export function createWhatsAppCloudApiClient(env, fetchImpl = globalThis.fetch) 
     },
     async sendImage(input) {
       return send(buildImagePayload(input));
+    },
+    async sendTemplate(input) {
+      return send(buildTemplatePayload(input));
     },
   });
 }

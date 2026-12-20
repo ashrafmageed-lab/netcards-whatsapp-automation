@@ -8,6 +8,6 @@
     "test:queue": "python3 test/outbound_queue.py",
     "test:retry": "python3 test/outbound_retry_failures.py",
     "test:operations": "python3 test/operations_dashboard.py",
-    "check": "node --check src/index.js && node --check src/security.js && node --check src/whatsapp.js && node --check src/conversation.js && node --check src/orders.js && node --check src/outbound.js && node --check src/operations.js && node --check src/operations_dashboard.js && node --check src/whatsapp_cloud_api.js && node --check src/outbound_dispatcher.js && node --check src/runtime_config.js"
+    "check": "node --check src/index.js && node --check src/security.js && node --check src/whatsapp.js && node --check src/conversation.js && node --check src/orders.js && node --check src/outbound.js && node --check src/operations.js && node --check src/operations_dashboard.js && node --check src/whatsapp_cloud_api.js && node --check src/outbound_dispatcher.js && node --check src/runtime_config.js && node --check src/card_delivery.js && node --check src/whatsapp_delivery_policy.js && node --check src/delivery_status.js"
   }
 }

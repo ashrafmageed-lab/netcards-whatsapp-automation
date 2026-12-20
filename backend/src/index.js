@@ -1,4 +1,5 @@
 import { normalizeWebhookEvent } from './whatsapp.js';
+import { applyDeliveryStatus } from './delivery_status.js';
 import { sha256Hex, timingSafeEqual, verifyMetaSignature } from './security.js';
 import {
   SESSION_STATES,
@@ -230,12 +231,18 @@ async function receiveWebhook(request, env) {
       timestamp,
     ).run();
 
-    const conversation = await processConversation(event, env, timestamp);
+    let conversation = null;
+    let delivery = null;
+    if (event.deliveryStatus) {
+      delivery = await applyDeliveryStatus(event, env, timestamp);
+    } else if (event.eventType.startsWith('message.')) {
+      conversation = await processConversation(event, env, timestamp);
+    }
     await env.DB.prepare(
       "UPDATE message_events SET status = 'PROCESSED', processed_at = ? WHERE provider_event_id = ?",
     ).bind(timestamp, event.providerEventId).run();
     // Phase 2 stores customers/sessions and previews replies only. No card is claimed and no message is sent.
-    return json({ ok: true, recorded: true, conversation });
+    return json({ ok: true, recorded: true, conversation, delivery });
   } catch (error) {
     await env.DB.prepare(
       "UPDATE message_events SET status = 'FAILED' WHERE provider_event_id = ?",

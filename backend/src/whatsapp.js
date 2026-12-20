@@ -1,4 +1,5 @@
 import { sha256Hex } from './security.js';
+import { normalizeDeliveryStatus } from './delivery_status.js';
 
 export async function normalizeWebhookEvent(payload) {
   const raw = JSON.stringify(payload);
@@ -8,6 +9,7 @@ export async function normalizeWebhookEvent(payload) {
   const value = change?.value ?? {};
   const message = value.messages?.[0];
   const status = value.statuses?.[0];
+  const deliveryStatus = normalizeDeliveryStatus(status);
 
   const providerEventId = message?.id
     ? `message:${message.id}`
@@ -25,5 +27,6 @@ export async function normalizeWebhookEvent(payload) {
     waId: message?.from ?? null,
     displayName: value.contacts?.[0]?.profile?.name ?? null,
     messageText: message?.type === 'text' ? message.text?.body ?? '' : null,
+    deliveryStatus,
   };
 }
