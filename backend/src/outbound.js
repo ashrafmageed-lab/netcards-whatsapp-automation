@@ -66,14 +66,27 @@ export async function claimOutboundMessage(input, env, timestamp = new Date().to
   const leaseToken = newId('lease');
   const leaseExpiresAt = new Date(Date.parse(timestamp) + LEASE_MS).toISOString();
 
+  const expirePreviousAttempt = env.DB.prepare(`
+    UPDATE outbound_attempts
+    SET status = 'FAILED', error_code = 'LEASE_EXPIRED',
+        error_message = 'worker lease expired before completion', completed_at = ?
+    WHERE outbound_message_id = ? AND status = 'CLAIMED'
+      AND EXISTS (
+        SELECT 1 FROM outbound_messages
+        WHERE id = outbound_attempts.outbound_message_id
+          AND status = 'PENDING' AND lease_expires_at <= ?
+      )
+  `).bind(timestamp, input.outboundMessageId, timestamp);
+
   const claim = env.DB.prepare(`
     UPDATE outbound_messages
-    SET attempts = attempts + 1,
+    SET status = 'PENDING',
+        attempts = attempts + 1,
         last_attempt_at = ?,
         lease_token = ?,
         lease_expires_at = ?,
         updated_at = ?
-    WHERE id = ? AND status = 'PENDING'
+    WHERE id = ? AND status IN ('PENDING', 'FAILED')
       AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
   `).bind(
     timestamp,
@@ -95,8 +108,8 @@ export async function claimOutboundMessage(input, env, timestamp = new Date().to
     input.outboundMessageId,
     leaseToken,
   );
-  const results = await env.DB.batch([claim, attempt]);
-  if (Number(results?.[0]?.meta?.changes ?? 0) !== 1 || Number(results?.[1]?.meta?.changes ?? 0) !== 1) {
+  const results = await env.DB.batch([expirePreviousAttempt, claim, attempt]);
+  if (Number(results?.[1]?.meta?.changes ?? 0) !== 1 || Number(results?.[2]?.meta?.changes ?? 0) !== 1) {
     return { kind: 'not_claimed' };
   }
 
