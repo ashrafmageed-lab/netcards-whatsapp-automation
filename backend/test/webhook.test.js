@@ -40,13 +40,13 @@ test('Meta signature validation accepts a valid signature and rejects a bad one'
   assert.equal(await verifyMetaSignature(raw, 'sha256=bad', 'test-secret'), false);
 });
 
-test('health endpoint is public and reports phase four issue confirmation mode', async () => {
+test('health endpoint is public and reports phase five outbound queue mode', async () => {
   const response = await worker.fetch(new Request('https://example.test/health'), {});
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), {
     ok: true,
     service: 'netcards-backend',
-    phase: 'phase-4-issue-confirmation',
+    phase: 'phase-5-outbound-queue',
   });
 });
 
@@ -77,6 +77,26 @@ test('admin endpoints require a bearer secret and unknown routes return 404', as
     env,
   );
   assert.equal(unauthorizedConfirmation.status, 401);
+
+  const unauthorizedClaim = await worker.fetch(
+    new Request('https://example.test/api/admin/outbound/claim', {
+      method: 'POST',
+      body: JSON.stringify({ outboundMessageId: 'message-1' }),
+      headers: { 'content-type': 'application/json' },
+    }),
+    env,
+  );
+  assert.equal(unauthorizedClaim.status, 401);
+
+  const unauthorizedResult = await worker.fetch(
+    new Request('https://example.test/api/admin/outbound/result', {
+      method: 'POST',
+      body: JSON.stringify({ outboundMessageId: 'message-1' }),
+      headers: { 'content-type': 'application/json' },
+    }),
+    env,
+  );
+  assert.equal(unauthorizedResult.status, 401);
 
   const notFoundResponse = await worker.fetch(
     new Request('https://example.test/not-found'),

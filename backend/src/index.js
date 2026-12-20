@@ -11,6 +11,7 @@ import {
   paymentMenu,
 } from './conversation.js';
 import { confirmOrder, reserveCard } from './orders.js';
+import { claimOutboundMessage, recordOutboundResult } from './outbound.js';
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -312,12 +313,40 @@ async function confirmReservedOrder(request, env) {
   });
 }
 
+async function claimOutbound(request, env) {
+  if (!requireAdmin(request, env)) return unauthorized();
+  let input;
+  try {
+    input = await request.json();
+  } catch {
+    return json({ error: 'invalid json' }, 400);
+  }
+  const result = await claimOutboundMessage(input, env, now());
+  if (result.kind === 'invalid') return json({ error: result.error }, 400);
+  if (result.kind === 'not_claimed') return json({ error: 'message is not claimable' }, 409);
+  return json({ ok: true, message: result.message });
+}
+
+async function recordOutbound(request, env) {
+  if (!requireAdmin(request, env)) return unauthorized();
+  let input;
+  try {
+    input = await request.json();
+  } catch {
+    return json({ error: 'invalid json' }, 400);
+  }
+  const result = await recordOutboundResult(input, env, now());
+  if (result.kind === 'invalid') return json({ error: result.error }, 400);
+  if (result.kind === 'lease_lost') return json({ error: 'lease lost or attempt already completed' }, 409);
+  return json({ ok: true, status: result.status });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     try {
       if (request.method === 'GET' && url.pathname === '/health') {
-        return json({ ok: true, service: 'netcards-backend', phase: 'phase-4-issue-confirmation' });
+        return json({ ok: true, service: 'netcards-backend', phase: 'phase-5-outbound-queue' });
       }
       if (request.method === 'GET' && url.pathname === '/webhooks/whatsapp') {
         return verifyWebhook(request, env);
@@ -337,6 +366,12 @@ export default {
       if (request.method === 'POST' && url.pathname === '/api/admin/orders/confirm') {
         return confirmReservedOrder(request, env);
       }
+      if (request.method === 'POST' && url.pathname === '/api/admin/outbound/claim') {
+        return claimOutbound(request, env);
+      }
+      if (request.method === 'POST' && url.pathname === '/api/admin/outbound/result') {
+        return recordOutbound(request, env);
+      }
       return json({ error: 'not found' }, 404);
     } catch (error) {
       console.error('request_failed', error instanceof Error ? error.message : 'unknown');
@@ -352,6 +387,10 @@ export {
   processConversation,
   confirmOrder,
   confirmReservedOrder,
+  claimOutbound,
+  claimOutboundMessage,
+  recordOutbound,
+  recordOutboundResult,
   reserveOrder,
   reserveCard,
   sha256Hex,

@@ -1,3 +1,5 @@
+import { enqueueOutboundMessages } from './outbound.js';
+
 const VALID_PAYMENT_METHODS = new Set([
   'CASH',
   'BANK_TRANSFER',
@@ -105,7 +107,10 @@ export async function confirmOrder(input, env, timestamp = new Date().toISOStrin
     FROM orders WHERE id = ?
   `).bind(input.orderId).first();
   if (!existing) return { kind: 'not_found' };
-  if (existing.status === 'ISSUED') return { kind: 'already_issued', order: existing };
+  if (existing.status === 'ISSUED') {
+    await enqueueOutboundMessages(input.orderId, env, timestamp);
+    return { kind: 'already_issued', order: existing };
+  }
   if (existing.status !== 'CREATED') return { kind: 'invalid_transition', order: existing };
 
   const issueCard = env.DB.prepare(`
@@ -144,7 +149,32 @@ export async function confirmOrder(input, env, timestamp = new Date().toISOStrin
     AND state = 'CONFIRM'
   `).bind(timestamp, input.orderId);
 
-  const batchResults = await env.DB.batch([issueCard, issueOrder, audit, completeSession]);
+  const queueText = env.DB.prepare(`
+    INSERT OR IGNORE INTO outbound_messages(
+      id, order_id, recipient_provider_user_id, kind, status, attempts, created_at, updated_at
+    )
+    SELECT ?, o.id, c.provider_user_id, 'CUSTOMER_TEXT', 'PENDING', 0, ?, ?
+    FROM orders o JOIN customers c ON c.id = o.customer_id
+    WHERE o.id = ? AND o.status = 'ISSUED'
+  `).bind(newId('outbound'), timestamp, timestamp, input.orderId);
+
+  const queueImage = env.DB.prepare(`
+    INSERT OR IGNORE INTO outbound_messages(
+      id, order_id, recipient_provider_user_id, kind, status, attempts, created_at, updated_at
+    )
+    SELECT ?, o.id, c.provider_user_id, 'CUSTOMER_IMAGE', 'PENDING', 0, ?, ?
+    FROM orders o JOIN customers c ON c.id = o.customer_id
+    WHERE o.id = ? AND o.status = 'ISSUED'
+  `).bind(newId('outbound'), timestamp, timestamp, input.orderId);
+
+  const batchResults = await env.DB.batch([
+    issueCard,
+    issueOrder,
+    audit,
+    completeSession,
+    queueText,
+    queueImage,
+  ]);
   const cardChanged = Number(batchResults?.[0]?.meta?.changes ?? 0);
   const orderChanged = Number(batchResults?.[1]?.meta?.changes ?? 0);
   if (cardChanged !== 1 || orderChanged !== 1) {
