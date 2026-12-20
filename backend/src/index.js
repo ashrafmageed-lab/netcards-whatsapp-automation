@@ -10,6 +10,7 @@ import {
   parsePaymentMethod,
   paymentMenu,
 } from './conversation.js';
+import { reserveCard } from './orders.js';
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -265,12 +266,36 @@ async function listInventory(request, env) {
   return json({ inventory: result.results });
 }
 
+async function reserveOrder(request, env) {
+  if (!requireAdmin(request, env)) return unauthorized();
+  let input;
+  try {
+    input = await request.json();
+  } catch {
+    return json({ error: 'invalid json' }, 400);
+  }
+
+  const result = await reserveCard(input, env, now());
+  if (result.kind === 'invalid') return json({ error: result.error }, 400);
+  if (result.kind === 'idempotency_conflict') {
+    return json({ error: 'idempotency conflict' }, 409);
+  }
+  if (result.kind === 'out_of_stock') {
+    return json({ error: 'no available card' }, 409);
+  }
+  return json({
+    ok: true,
+    duplicate: result.kind === 'existing',
+    order: result.order,
+  }, result.kind === 'created' ? 201 : 200);
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     try {
       if (request.method === 'GET' && url.pathname === '/health') {
-        return json({ ok: true, service: 'netcards-backend', phase: 'phase-2-conversation-record-only' });
+        return json({ ok: true, service: 'netcards-backend', phase: 'phase-3-atomic-reservation' });
       }
       if (request.method === 'GET' && url.pathname === '/webhooks/whatsapp') {
         return verifyWebhook(request, env);
@@ -283,6 +308,9 @@ export default {
       }
       if (request.method === 'GET' && url.pathname === '/api/admin/inventory') {
         return listInventory(request, env);
+      }
+      if (request.method === 'POST' && url.pathname === '/api/admin/orders/reserve') {
+        return reserveOrder(request, env);
       }
       return json({ error: 'not found' }, 404);
     } catch (error) {
@@ -297,6 +325,8 @@ export {
   listInventory,
   normalizeWebhookEvent,
   processConversation,
+  reserveOrder,
+  reserveCard,
   sha256Hex,
   verifyMetaSignature,
 };
