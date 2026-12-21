@@ -87,6 +87,12 @@ export async function dispatchOutboundMessage({
       status: 'SENT',
       providerMessageId: providerResult.providerMessageId,
     }, env, timestamp);
+    if (recorded?.kind !== 'recorded') {
+      // A provider acceptance is not a durable SENT result until the lease-bound
+      // database write confirms both message and attempt state transitions.
+      // The lease-expiry path quarantines unresolved outcomes conservatively.
+      return { kind: 'unknown', reason: 'provider_accepted_result_not_persisted', recorded };
+    }
     return { kind: 'sent', providerMessageId: providerResult.providerMessageId, recorded };
   } catch {
     // Meta accepted the request but persistence failed. Lease expiry will quarantine it.
