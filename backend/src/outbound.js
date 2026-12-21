@@ -23,6 +23,9 @@ export function validateOutboundResultInput(input) {
   if (!RESULT_STATUSES.has(input.status)) {
     return { ok: false, error: 'invalid_result_status' };
   }
+  if (input.retryable !== undefined && typeof input.retryable !== 'boolean') {
+    return { ok: false, error: 'invalid_retryable_flag' };
+  }
   if (input.status === 'SENT' && (typeof input.providerMessageId !== 'string' || input.providerMessageId.trim() === '')) {
     return { ok: false, error: 'provider_message_id_required' };
   }
@@ -68,7 +71,7 @@ export async function claimOutboundMessage(input, env, timestamp = new Date().to
 
   const expirePreviousAttempt = env.DB.prepare(`
     UPDATE outbound_attempts
-    SET status = 'FAILED', delivery_uncertain = 1, error_code = 'LEASE_EXPIRED',
+    SET status = 'FAILED', delivery_uncertain = 1, retryable = 0, error_code = 'LEASE_EXPIRED',
         error_message = 'worker lease expired before completion', completed_at = ?
     WHERE outbound_message_id = ? AND status = 'CLAIMED'
       AND EXISTS (
@@ -82,6 +85,7 @@ export async function claimOutboundMessage(input, env, timestamp = new Date().to
     UPDATE outbound_messages
     SET status = 'FAILED',
         delivery_uncertain = 1,
+        retryable = 0,
         last_error = 'delivery_outcome_unknown_after_lease_expiry',
         lease_token = NULL,
         lease_expires_at = NULL,
@@ -105,8 +109,8 @@ export async function claimOutboundMessage(input, env, timestamp = new Date().to
         lease_token = ?,
         lease_expires_at = ?,
         updated_at = ?
-    WHERE id = ? AND status IN ('PENDING', 'FAILED')
-      AND delivery_uncertain = 0
+    WHERE id = ? AND delivery_uncertain = 0
+      AND (status = 'PENDING' OR (status = 'FAILED' AND retryable = 1))
       AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
   `).bind(
     timestamp,
@@ -134,7 +138,7 @@ export async function claimOutboundMessage(input, env, timestamp = new Date().to
   }
 
   const message = await env.DB.prepare(`
-    SELECT id, order_id, recipient_provider_user_id, kind, status, attempts, delivery_uncertain, lease_token, lease_expires_at
+    SELECT id, order_id, recipient_provider_user_id, kind, status, attempts, delivery_uncertain, retryable, lease_token, lease_expires_at
     FROM outbound_messages WHERE id = ?
   `).bind(input.outboundMessageId).first();
   return { kind: 'claimed', message };
@@ -145,18 +149,20 @@ export async function recordOutboundResult(input, env, timestamp = new Date().to
   if (!validation.ok) return { kind: 'invalid', error: validation.error };
   const storedStatus = input.status === 'UNKNOWN' ? 'FAILED' : input.status;
   const deliveryUncertain = input.status === 'UNKNOWN' ? 1 : 0;
+  const retryable = input.status === 'FAILED' && input.retryable === true ? 1 : 0;
   const errorMessage = input.status !== 'SENT' ? String(input.errorMessage ?? '').slice(0, 1000) : null;
   const providerMessageId = input.status === 'SENT' ? input.providerMessageId : null;
 
   const messageUpdate = env.DB.prepare(`
     UPDATE outbound_messages
-    SET status = ?, delivery_uncertain = ?,
+    SET status = ?, delivery_uncertain = ?, retryable = ?,
         provider_message_id = COALESCE(?, provider_message_id),
         last_error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?
     WHERE id = ? AND status = 'PENDING' AND lease_token = ?
   `).bind(
     storedStatus,
     deliveryUncertain,
+    retryable,
     providerMessageId,
     errorMessage,
     timestamp,
@@ -165,12 +171,13 @@ export async function recordOutboundResult(input, env, timestamp = new Date().to
   );
   const attemptUpdate = env.DB.prepare(`
     UPDATE outbound_attempts
-    SET status = ?, delivery_uncertain = ?, provider_message_id = ?,
+    SET status = ?, delivery_uncertain = ?, retryable = ?, provider_message_id = ?,
         error_code = ?, error_message = ?, completed_at = ?
     WHERE outbound_message_id = ? AND lease_token = ? AND status = 'CLAIMED'
   `).bind(
     storedStatus,
     deliveryUncertain,
+    retryable,
     providerMessageId,
     input.errorCode ?? null,
     errorMessage,
