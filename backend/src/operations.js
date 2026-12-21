@@ -52,7 +52,7 @@ export async function getOperationsSummary(env, timestamp = new Date().toISOStri
       ORDER BY a.created_at DESC LIMIT 20
     `).all(),
     env.DB.prepare(`
-      SELECT id, order_id, recipient_provider_user_id, kind, status, attempts, delivery_uncertain,
+      SELECT id, order_id, recipient_provider_user_id, kind, status, attempts, delivery_uncertain, retryable,
         provider_message_id, last_error, last_attempt_at, lease_expires_at, created_at, updated_at
       FROM outbound_messages ORDER BY updated_at DESC LIMIT 20
     `).all(),
@@ -82,7 +82,7 @@ export async function listOperationsMessages(env, filters = {}) {
   const status = parseOperationsFilter(filters.status, ALLOWED_STATUSES);
   const kind = parseOperationsFilter(filters.kind, ALLOWED_KINDS);
   const result = await env.DB.prepare(`
-    SELECT id, order_id, recipient_provider_user_id, kind, status, attempts, delivery_uncertain,
+    SELECT id, order_id, recipient_provider_user_id, kind, status, attempts, delivery_uncertain, retryable,
       provider_message_id, last_error, last_attempt_at, lease_expires_at, created_at, updated_at
     FROM outbound_messages
     WHERE (? IS NULL OR status = ?) AND (? IS NULL OR kind = ?)
@@ -102,7 +102,7 @@ export async function listOperationsAttempts(env, filters = {}) {
     ? filters.status
     : null;
   const result = await env.DB.prepare(`
-    SELECT a.id, a.outbound_message_id, a.attempt_no, a.status, a.delivery_uncertain, a.provider_message_id,
+    SELECT a.id, a.outbound_message_id, a.attempt_no, a.status, a.delivery_uncertain, a.retryable, a.provider_message_id,
       a.error_code, a.error_message, a.created_at, a.completed_at, m.kind, m.order_id
     FROM outbound_attempts a
     JOIN outbound_messages m ON m.id = a.outbound_message_id
