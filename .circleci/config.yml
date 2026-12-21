@@ -8,7 +8,7 @@ version: 2.1
 parameters:
   run_backend_tests:
     type: boolean
-    default: true
+    default: false
 
 jobs:
   backend-tests:

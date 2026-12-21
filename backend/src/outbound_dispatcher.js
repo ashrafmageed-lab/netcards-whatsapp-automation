@@ -1,4 +1,5 @@
 import { claimOutboundMessage, recordOutboundResult } from './outbound.js';
+import { isRetryableStatus } from './whatsapp_cloud_api.js';
 
 function requiredString(value, name) {
   if (typeof value !== 'string' || value.trim() === '') throw new Error(`${name}_required`);
@@ -73,7 +74,7 @@ export async function dispatchOutboundMessage({
       outboundMessageId: message.id,
       leaseToken: message.lease_token,
       status: outcomeUnknown ? 'UNKNOWN' : 'FAILED',
-      retryable: error?.retryable === true,
+      retryable: error?.retryable === true || (error?.retryable == null && isRetryableStatus(error?.status)),
       errorCode: providerErrorCode(error),
       errorMessage: error?.message,
     }, env, timestamp);
