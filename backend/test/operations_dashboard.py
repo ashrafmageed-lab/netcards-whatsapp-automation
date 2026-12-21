@@ -29,6 +29,7 @@ with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
             ('attempt-4', 'message-sent', 1, 'lease-sent', 'SENT', None, '2026-05-01T00:02:00Z'),
         ],
     )
+    conn.execute("UPDATE outbound_messages SET delivery_uncertain=1 WHERE id='message-failed'")
     conn.commit()
 
     timestamp = '2026-05-01T00:03:00Z'
@@ -36,6 +37,7 @@ with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
         """SELECT COUNT(*) AS total_messages,
            COALESCE(SUM(CASE WHEN status='PENDING' THEN 1 ELSE 0 END),0),
            COALESCE(SUM(CASE WHEN status='FAILED' THEN 1 ELSE 0 END),0),
+           COALESCE(SUM(CASE WHEN delivery_uncertain=1 THEN 1 ELSE 0 END),0),
            COALESCE(SUM(CASE WHEN status IN ('SENT','DELIVERED','READ') THEN 1 ELSE 0 END),0),
            COALESCE(SUM(CASE WHEN lease_token IS NOT NULL AND lease_expires_at > ? THEN 1 ELSE 0 END),0),
            COALESCE(SUM(CASE WHEN lease_token IS NOT NULL AND lease_expires_at <= ? THEN 1 ELSE 0 END),0)
@@ -49,7 +51,7 @@ with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
            FROM outbound_attempts WHERE created_at >= '2026-04-30T00:03:00Z'""",
     ).fetchone()
     failures = conn.execute("SELECT COUNT(*) FROM outbound_attempts WHERE status='FAILED'").fetchone()[0]
-    assert queue == (3, 1, 1, 1, 1, 1), queue
+    assert queue == (3, 1, 1, 1, 1, 1, 1), queue
     assert attempts == (4, 2, 1), attempts
     assert failures == 2, failures
     conn.close()
