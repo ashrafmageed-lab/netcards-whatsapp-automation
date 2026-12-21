@@ -56,7 +56,7 @@ test('worker.fetch processes only one of two concurrent deliveries of a new even
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM message_events').get().count, 1);
   assert.equal(sqlite.prepare("SELECT status FROM message_events WHERE provider_event_id = 'message:wamid.webhook-idempotency-1'").get().status, 'PROCESSED');
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_RECEIVED'").get().count, 1);
-  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM customers').get().count, 2);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM customers WHERE provider_user_id = '201000000000'").get().count, 1);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM conversation_sessions').get().count, 1);
   sqlite.close();
 });
