@@ -1,0 +1,42 @@
+name: Backend CI
+
+on:
+  push:
+    branches:
+      - master
+      - audit/**
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Syntax check
+        working-directory: backend
+        run: npm run check
+      - name: Unit tests
+        working-directory: backend
+        run: npm test
+      - name: Reservation concurrency
+        working-directory: backend
+        run: npm run test:concurrency
+      - name: Queue concurrency
+        working-directory: backend
+        run: npm run test:queue
+      - name: Retry and lease recovery
+        working-directory: backend
+        run: npm run test:retry
+      - name: Operations dashboard data
+        working-directory: backend
+        run: npm run test:operations
