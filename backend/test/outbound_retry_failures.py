@@ -18,7 +18,7 @@ def claim(conn, message_id, timestamp):
     conn.execute('BEGIN IMMEDIATE')
     conn.execute(
         """UPDATE outbound_attempts
-           SET status='FAILED', delivery_uncertain=1, error_code='LEASE_EXPIRED',
+           SET status='FAILED', delivery_uncertain=1, retryable=0, error_code='LEASE_EXPIRED',
                error_message='worker lease expired before completion', completed_at=?
            WHERE outbound_message_id=? AND status='CLAIMED'
              AND EXISTS (
@@ -31,7 +31,7 @@ def claim(conn, message_id, timestamp):
     conn.execute(
         """UPDATE outbound_messages
            SET status='FAILED', delivery_uncertain=1,
-               last_error='delivery_outcome_unknown_after_lease_expiry',
+               last_error='delivery_outcome_unknown_after_lease_expiry', retryable=0,
                lease_token=NULL, lease_expires_at=NULL, updated_at=?
            WHERE id=? AND status='PENDING' AND lease_token IS NOT NULL
              AND lease_expires_at <= ?
@@ -47,7 +47,8 @@ def claim(conn, message_id, timestamp):
     changed = conn.execute(
         """UPDATE outbound_messages
            SET status='PENDING', attempts=attempts+1, last_attempt_at=?, lease_token=?, lease_expires_at=?, updated_at=?
-           WHERE id=? AND status IN ('PENDING', 'FAILED') AND delivery_uncertain=0
+           WHERE id=? AND delivery_uncertain=0
+             AND (status='PENDING' OR (status='FAILED' AND retryable=1))
              AND (lease_expires_at IS NULL OR lease_expires_at <= ?)""",
         (timestamp, token, expires, timestamp, message_id, timestamp),
     ).rowcount
@@ -62,21 +63,22 @@ def claim(conn, message_id, timestamp):
     return token if changed == 1 else None
 
 
-def result(conn, message_id, token, status, timestamp, error_code=None, uncertain=False):
+def result(conn, message_id, token, status, timestamp, error_code=None, uncertain=False, retryable=False):
     stored_status = 'FAILED' if status == 'UNKNOWN' else status
     delivery_uncertain = 1 if status == 'UNKNOWN' or uncertain else 0
+    can_retry = 1 if status == 'FAILED' and retryable else 0
     conn.execute('BEGIN IMMEDIATE')
     message_changed = conn.execute(
         """UPDATE outbound_messages
-           SET status=?, delivery_uncertain=?, last_error=?, lease_token=NULL, lease_expires_at=NULL, updated_at=?
+           SET status=?, delivery_uncertain=?, retryable=?, last_error=?, lease_token=NULL, lease_expires_at=NULL, updated_at=?
            WHERE id=? AND status='PENDING' AND lease_token=?""",
-        (stored_status, delivery_uncertain, error_code, timestamp, message_id, token),
+        (stored_status, delivery_uncertain, can_retry, error_code, timestamp, message_id, token),
     ).rowcount
     attempt_changed = conn.execute(
         """UPDATE outbound_attempts
-           SET status=?, delivery_uncertain=?, error_code=?, completed_at=?
+           SET status=?, delivery_uncertain=?, retryable=?, error_code=?, completed_at=?
            WHERE outbound_message_id=? AND lease_token=? AND status='CLAIMED'""",
-        (stored_status, delivery_uncertain, error_code, timestamp, message_id, token),
+        (stored_status, delivery_uncertain, can_retry, error_code, timestamp, message_id, token),
     ).rowcount
     conn.commit()
     return message_changed, attempt_changed
@@ -94,16 +96,27 @@ with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
     conn.execute("INSERT INTO outbound_messages(id, order_id, recipient_provider_user_id, kind, created_at, updated_at) VALUES ('message-1', 'order-1', 'wa-1', 'CUSTOMER_TEXT', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')")
     conn.execute("INSERT INTO outbound_messages(id, order_id, recipient_provider_user_id, kind, created_at, updated_at) VALUES ('message-2', 'order-1', 'wa-1', 'CUSTOMER_IMAGE', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')")
     conn.execute("INSERT INTO outbound_messages(id, recipient_provider_user_id, kind, created_at, updated_at) VALUES ('message-3', 'wa-1', 'ADMIN_NOTIFICATION', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')")
+    conn.execute("INSERT INTO outbound_messages(id, recipient_provider_user_id, kind, created_at, updated_at) VALUES ('message-4', 'wa-1', 'CUSTOMER_TEXT', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')")
     conn.commit()
 
     # A definite provider rejection can be retried.
     token_1 = claim(conn, 'message-1', '2026-04-01T00:00:00Z')
     assert token_1
-    assert result(conn, 'message-1', token_1, 'FAILED', '2026-04-01T00:01:00Z', 'HTTP_429') == (1, 1)
+    assert result(conn, 'message-1', token_1, 'FAILED', '2026-04-01T00:01:00Z', 'HTTP_429', retryable=True) == (1, 1)
     token_2 = claim(conn, 'message-1', '2026-04-01T00:02:00Z')
     assert token_2
     assert result(conn, 'message-1', token_1, 'FAILED', '2026-04-01T00:03:00Z', 'STALE_RESULT') == (0, 0)
     assert result(conn, 'message-1', token_2, 'SENT', '2026-04-01T00:04:00Z') == (1, 1)
+
+    # A permanent explicit rejection is not retried.
+    token_auth = claim(conn, 'message-4', '2026-04-01T00:00:00Z')
+    assert token_auth
+    assert result(conn, 'message-4', token_auth, 'FAILED', '2026-04-01T00:01:00Z', 'HTTP_401') == (1, 1)
+    assert claim(conn, 'message-4', '2026-04-01T00:10:00Z') is None
+    permanent = conn.execute(
+        "SELECT status, delivery_uncertain, retryable, attempts FROM outbound_messages WHERE id='message-4'"
+    ).fetchone()
+    assert permanent == ('FAILED', 0, 0, 1), permanent
 
     # An explicit UNKNOWN result is quarantined and never automatically reclaimed.
     token_unknown = claim(conn, 'message-2', '2026-04-01T00:00:00Z')
@@ -111,22 +124,22 @@ with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
     assert result(conn, 'message-2', token_unknown, 'UNKNOWN', '2026-04-01T00:01:00Z', 'NETWORK_TIMEOUT') == (1, 1)
     assert claim(conn, 'message-2', '2026-04-01T00:10:00Z') is None
     unknown = conn.execute(
-        "SELECT status, delivery_uncertain, attempts, lease_token FROM outbound_messages WHERE id='message-2'"
+        "SELECT status, delivery_uncertain, retryable, attempts, lease_token FROM outbound_messages WHERE id='message-2'"
     ).fetchone()
-    assert unknown == ('FAILED', 1, 1, None), unknown
+    assert unknown == ('FAILED', 1, 0, 1, None), unknown
 
     # A worker crash after claiming is conservatively quarantined after lease expiry.
     token_crashed = claim(conn, 'message-3', '2026-04-01T00:05:00Z')
     assert token_crashed
     assert claim(conn, 'message-3', '2026-04-01T00:16:00Z') is None
     quarantined = conn.execute(
-        "SELECT status, delivery_uncertain, attempts, lease_token, last_error FROM outbound_messages WHERE id='message-3'"
+        "SELECT status, delivery_uncertain, retryable, attempts, lease_token, last_error FROM outbound_messages WHERE id='message-3'"
     ).fetchone()
-    assert quarantined == ('FAILED', 1, 1, None, 'delivery_outcome_unknown_after_lease_expiry'), quarantined
+    assert quarantined == ('FAILED', 1, 0, 1, None, 'delivery_outcome_unknown_after_lease_expiry'), quarantined
     attempts = conn.execute(
-        "SELECT attempt_no, status, delivery_uncertain, error_code FROM outbound_attempts WHERE outbound_message_id='message-3' ORDER BY attempt_no"
+        "SELECT attempt_no, status, delivery_uncertain, retryable, error_code FROM outbound_attempts WHERE outbound_message_id='message-3' ORDER BY attempt_no"
     ).fetchall()
-    assert attempts == [(1, 'FAILED', 1, 'LEASE_EXPIRED')], attempts
+    assert attempts == [(1, 'FAILED', 1, 0, 'LEASE_EXPIRED')], attempts
 
     card_order = conn.execute("SELECT status, order_id FROM cards WHERE id='card-1'").fetchone()
     assert card_order == ('ISSUED', 'order-1'), card_order
