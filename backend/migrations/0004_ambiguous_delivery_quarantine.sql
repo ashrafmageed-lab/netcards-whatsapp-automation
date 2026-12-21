@@ -4,9 +4,19 @@ ALTER TABLE outbound_messages
   ADD COLUMN delivery_uncertain INTEGER NOT NULL DEFAULT 0
   CHECK (delivery_uncertain IN (0, 1));
 
+-- Explicit provider rejections may be retried; permanent failures must not loop.
+-- Existing messages retain the previous retry behavior through default 1.
+ALTER TABLE outbound_messages
+  ADD COLUMN retryable INTEGER NOT NULL DEFAULT 1
+  CHECK (retryable IN (0, 1));
+
 ALTER TABLE outbound_attempts
   ADD COLUMN delivery_uncertain INTEGER NOT NULL DEFAULT 0
   CHECK (delivery_uncertain IN (0, 1));
+
+ALTER TABLE outbound_attempts
+  ADD COLUMN retryable INTEGER NOT NULL DEFAULT 0
+  CHECK (retryable IN (0, 1));
 
 CREATE INDEX IF NOT EXISTS idx_outbound_uncertain
   ON outbound_messages(delivery_uncertain, status, updated_at);
