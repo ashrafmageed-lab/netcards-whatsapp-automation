@@ -5,7 +5,7 @@ from pathlib import Path
 ROOT = Path(__file__).parents[1]
 with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
     conn = sqlite3.connect(db_file.name)
-    for name in ('0001_initial.sql', '0002_conversation_sessions.sql', '0003_outbound_delivery_queue.sql'):
+    for name in ('0001_initial.sql', '0002_conversation_sessions.sql', '0003_outbound_delivery_queue.sql', '0004_ambiguous_delivery_quarantine.sql'):
         conn.executescript((ROOT / 'migrations' / name).read_text())
     conn.execute("INSERT INTO categories(id, name, created_at, updated_at) VALUES ('daily', 'Daily', '2026-01-01', '2026-01-01')")
     conn.execute("INSERT INTO customers(id, provider_user_id, created_at, updated_at) VALUES ('customer-1', 'wa-1', '2026-01-01', '2026-01-01')")
