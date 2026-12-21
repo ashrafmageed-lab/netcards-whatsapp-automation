@@ -1,5 +1,5 @@
 const OUTBOUND_KINDS = new Set(['CUSTOMER_TEXT', 'CUSTOMER_IMAGE']);
-const RESULT_STATUSES = new Set(['SENT', 'FAILED']);
+const RESULT_STATUSES = new Set(['SENT', 'FAILED', 'UNKNOWN']);
 const LEASE_MS = 5 * 60 * 1000;
 
 function newId(prefix) {
@@ -68,13 +68,32 @@ export async function claimOutboundMessage(input, env, timestamp = new Date().to
 
   const expirePreviousAttempt = env.DB.prepare(`
     UPDATE outbound_attempts
-    SET status = 'FAILED', error_code = 'LEASE_EXPIRED',
+    SET status = 'FAILED', delivery_uncertain = 1, error_code = 'LEASE_EXPIRED',
         error_message = 'worker lease expired before completion', completed_at = ?
     WHERE outbound_message_id = ? AND status = 'CLAIMED'
       AND EXISTS (
         SELECT 1 FROM outbound_messages
         WHERE id = outbound_attempts.outbound_message_id
           AND status = 'PENDING' AND lease_expires_at <= ?
+      )
+  `).bind(timestamp, input.outboundMessageId, timestamp);
+
+  const quarantineExpired = env.DB.prepare(`
+    UPDATE outbound_messages
+    SET status = 'FAILED',
+        delivery_uncertain = 1,
+        last_error = 'delivery_outcome_unknown_after_lease_expiry',
+        lease_token = NULL,
+        lease_expires_at = NULL,
+        updated_at = ?
+    WHERE id = ? AND status = 'PENDING'
+      AND lease_token IS NOT NULL AND lease_expires_at <= ?
+      AND EXISTS (
+        SELECT 1 FROM outbound_attempts
+        WHERE outbound_message_id = outbound_messages.id
+          AND lease_token = outbound_messages.lease_token
+          AND status = 'FAILED' AND delivery_uncertain = 1
+          AND error_code = 'LEASE_EXPIRED'
       )
   `).bind(timestamp, input.outboundMessageId, timestamp);
 
@@ -87,6 +106,7 @@ export async function claimOutboundMessage(input, env, timestamp = new Date().to
         lease_expires_at = ?,
         updated_at = ?
     WHERE id = ? AND status IN ('PENDING', 'FAILED')
+      AND delivery_uncertain = 0
       AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
   `).bind(
     timestamp,
@@ -108,13 +128,13 @@ export async function claimOutboundMessage(input, env, timestamp = new Date().to
     input.outboundMessageId,
     leaseToken,
   );
-  const results = await env.DB.batch([expirePreviousAttempt, claim, attempt]);
-  if (Number(results?.[1]?.meta?.changes ?? 0) !== 1 || Number(results?.[2]?.meta?.changes ?? 0) !== 1) {
+  const results = await env.DB.batch([expirePreviousAttempt, quarantineExpired, claim, attempt]);
+  if (Number(results?.[2]?.meta?.changes ?? 0) !== 1 || Number(results?.[3]?.meta?.changes ?? 0) !== 1) {
     return { kind: 'not_claimed' };
   }
 
   const message = await env.DB.prepare(`
-    SELECT id, order_id, recipient_provider_user_id, kind, status, attempts, lease_token, lease_expires_at
+    SELECT id, order_id, recipient_provider_user_id, kind, status, attempts, delivery_uncertain, lease_token, lease_expires_at
     FROM outbound_messages WHERE id = ?
   `).bind(input.outboundMessageId).first();
   return { kind: 'claimed', message };
@@ -123,16 +143,20 @@ export async function claimOutboundMessage(input, env, timestamp = new Date().to
 export async function recordOutboundResult(input, env, timestamp = new Date().toISOString()) {
   const validation = validateOutboundResultInput(input);
   if (!validation.ok) return { kind: 'invalid', error: validation.error };
-  const errorMessage = input.status === 'FAILED' ? String(input.errorMessage ?? '').slice(0, 1000) : null;
+  const storedStatus = input.status === 'UNKNOWN' ? 'FAILED' : input.status;
+  const deliveryUncertain = input.status === 'UNKNOWN' ? 1 : 0;
+  const errorMessage = input.status !== 'SENT' ? String(input.errorMessage ?? '').slice(0, 1000) : null;
   const providerMessageId = input.status === 'SENT' ? input.providerMessageId : null;
 
   const messageUpdate = env.DB.prepare(`
     UPDATE outbound_messages
-    SET status = ?, provider_message_id = COALESCE(?, provider_message_id),
+    SET status = ?, delivery_uncertain = ?,
+        provider_message_id = COALESCE(?, provider_message_id),
         last_error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?
     WHERE id = ? AND status = 'PENDING' AND lease_token = ?
   `).bind(
-    input.status,
+    storedStatus,
+    deliveryUncertain,
     providerMessageId,
     errorMessage,
     timestamp,
@@ -141,10 +165,12 @@ export async function recordOutboundResult(input, env, timestamp = new Date().to
   );
   const attemptUpdate = env.DB.prepare(`
     UPDATE outbound_attempts
-    SET status = ?, provider_message_id = ?, error_code = ?, error_message = ?, completed_at = ?
+    SET status = ?, delivery_uncertain = ?, provider_message_id = ?,
+        error_code = ?, error_message = ?, completed_at = ?
     WHERE outbound_message_id = ? AND lease_token = ? AND status = 'CLAIMED'
   `).bind(
-    input.status,
+    storedStatus,
+    deliveryUncertain,
     providerMessageId,
     input.errorCode ?? null,
     errorMessage,
