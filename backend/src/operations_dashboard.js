@@ -13,7 +13,7 @@ export function operationsDashboardHtml() {
 <section class="top"><h1>لوحة عمليات NetCards</h1><label>Bearer Secret<input id="token" type="password" autocomplete="off" placeholder="أدخل السر محليًا فقط"></label><button class="button" id="refresh">تحديث</button><span class="muted" id="updated">لم يتم التحميل</span></section>
 <div id="error" class="error"></div>
 <section class="grid" id="cards"></section>
-<section class="section"><h2>آخر الرسائل</h2><table><thead><tr><th>النوع</th><th>الحالة</th><th>نتيجة الإرسال</th><th>المحاولات</th><th>Lease</th><th>آخر خطأ</th><th>التحديث</th></tr></thead><tbody id="messages"></tbody></table></section>
+<section class="section"><h2>آخر الرسائل</h2><table><thead><tr><th>النوع</th><th>الحالة</th><th>نتيجة الإرسال</th><th>إعادة المحاولة</th><th>المحاولات</th><th>Lease</th><th>آخر خطأ</th><th>التحديث</th></tr></thead><tbody id="messages"></tbody></table></section>
 <section class="section"><h2>آخر حالات الفشل</h2><table><thead><tr><th>المحاولة</th><th>النوع</th><th>الحالة</th><th>الرمز</th><th>الوقت</th></tr></thead><tbody id="failures"></tbody></table></section>
 </main>
 <script>
@@ -25,7 +25,7 @@ function render(data){
  const q=data.queue||{}; const a=data.attempts||{};
  const cards=[['كل الرسائل',q.total_messages],['قيد الانتظار',q.pending_messages],['فاشلة',q.failed_messages,'danger'],['نتيجة غير مؤكدة',q.uncertain_messages,'danger'],['مكتملة',q.completed_messages,'good'],['Leases نشطة',q.active_leases],['Leases منتهية',q.expired_leases,'danger'],['محاولات 24 ساعة',a.attempts_24h],['فشل 24 ساعة',a.failed_attempts_24h,'danger']];
  document.getElementById('cards').innerHTML=cards.map(([label,value,cls])=>'<div class="card"><span class="muted">'+esc(label)+'</span><strong class="'+(cls||'')+'">'+esc(value)+'</strong></div>').join('');
- document.getElementById('messages').innerHTML=(data.recentMessages||[]).map(m=>'<tr><td>'+esc(m.kind)+'</td><td>'+esc(m.status)+'</td><td class=\"danger\">'+esc(m.delivery_uncertain?'غير مؤكدة — مراجعة مطلوبة':'—')+'</td><td>'+esc(m.attempts)+'</td><td>'+esc(m.hasActiveLease?'نشط':(m.leaseExpiresAt?'منتهي':'—'))+'</td><td>'+esc(m.last_error)+'</td><td>'+esc(m.updated_at)+'</td></tr>').join('')||'<tr><td colspan="7">لا توجد رسائل</td></tr>';
+ document.getElementById('messages').innerHTML=(data.recentMessages||[]).map(m=>'<tr><td>'+esc(m.kind)+'</td><td>'+esc(m.status)+'</td><td class=\"danger\">'+esc(m.delivery_uncertain?'غير مؤكدة — مراجعة مطلوبة':'—')+'</td><td>'+esc(m.retryable?'مسموحة':'متوقفة')+'</td><td>'+esc(m.attempts)+'</td><td>'+esc(m.hasActiveLease?'نشط':(m.leaseExpiresAt?'منتهي':'—'))+'</td><td>'+esc(m.last_error)+'</td><td>'+esc(m.updated_at)+'</td></tr>').join('')||'<tr><td colspan="8">لا توجد رسائل</td></tr>';
  document.getElementById('failures').innerHTML=(data.recentFailures||[]).map(a=>'<tr><td>'+esc(a.attempt_no)+'</td><td>'+esc(a.kind)+'</td><td>'+esc(a.status)+'</td><td>'+esc(a.error_code)+'</td><td>'+esc(a.created_at)+'</td></tr>').join('')||'<tr><td colspan="5">لا توجد حالات فشل</td></tr>';
  document.getElementById('updated').textContent='آخر تحديث: '+data.generatedAt;
 }
