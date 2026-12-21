@@ -91,7 +91,7 @@ with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
     conn.execute("INSERT INTO customers(id, provider_user_id, created_at, updated_at) VALUES ('customer-1', 'wa-1', '2026-01-01', '2026-01-01')")
     conn.execute("INSERT INTO cards(id, category_id, username, password_ciphertext, status, order_id, created_at, updated_at) VALUES ('card-1', 'daily', 'user-1', 'ciphertext', 'ISSUED', 'order-1', '2026-01-01', '2026-01-01')")
     conn.execute("INSERT INTO orders(id, customer_id, category_id, card_id, payment_method_claim, status, idempotency_key, created_at, updated_at) VALUES ('order-1', 'customer-1', 'daily', 'card-1', 'CASH', 'ISSUED', 'key-1', '2026-01-01', '2026-01-01')")
-    for message_id in ('message-1', 'message-2'):
+    for message_id in ('message-1', 'message-2', 'message-3'):
         conn.execute(
             "INSERT INTO outbound_messages(id, order_id, recipient_provider_user_id, kind, created_at, updated_at) VALUES (?, 'order-1', 'wa-1', 'CUSTOMER_TEXT', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')",
             (message_id,),
@@ -118,21 +118,17 @@ with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
     assert unknown == ('FAILED', 1, 1, None), unknown
 
     # A worker crash after claiming is conservatively quarantined after lease expiry.
-    token_crashed = claim(conn, 'message-1', '2026-04-01T00:05:00Z')
+    token_crashed = claim(conn, 'message-3', '2026-04-01T00:05:00Z')
     assert token_crashed
-    assert claim(conn, 'message-1', '2026-04-01T00:16:00Z') is None
+    assert claim(conn, 'message-3', '2026-04-01T00:16:00Z') is None
     quarantined = conn.execute(
-        "SELECT status, delivery_uncertain, attempts, lease_token, last_error FROM outbound_messages WHERE id='message-1'"
+        "SELECT status, delivery_uncertain, attempts, lease_token, last_error FROM outbound_messages WHERE id='message-3'"
     ).fetchone()
-    assert quarantined == ('FAILED', 1, 3, None, 'delivery_outcome_unknown_after_lease_expiry'), quarantined
+    assert quarantined == ('FAILED', 1, 1, None, 'delivery_outcome_unknown_after_lease_expiry'), quarantined
     attempts = conn.execute(
-        "SELECT attempt_no, status, delivery_uncertain, error_code FROM outbound_attempts WHERE outbound_message_id='message-1' ORDER BY attempt_no"
+        "SELECT attempt_no, status, delivery_uncertain, error_code FROM outbound_attempts WHERE outbound_message_id='message-3' ORDER BY attempt_no"
     ).fetchall()
-    assert attempts == [
-        (1, 'FAILED', 0, 'HTTP_429'),
-        (2, 'SENT', 0, None),
-        (3, 'FAILED', 1, 'LEASE_EXPIRED'),
-    ], attempts
+    assert attempts == [(1, 'FAILED', 1, 'LEASE_EXPIRED')], attempts
 
     card_order = conn.execute("SELECT status, order_id FROM cards WHERE id='card-1'").fetchone()
     assert card_order == ('ISSUED', 'order-1'), card_order
