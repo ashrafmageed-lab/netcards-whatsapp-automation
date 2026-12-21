@@ -196,8 +196,8 @@ async function receiveWebhook(request, env) {
   const timestamp = now();
   const result = await env.DB.prepare(`
     INSERT OR IGNORE INTO message_events
-      (provider_event_id, payload_hash, event_type, payload_json, first_seen_at, last_seen_at)
-    VALUES (?, ?, ?, ?, ?, ?)
+      (provider_event_id, payload_hash, event_type, payload_json, status, first_seen_at, last_seen_at)
+    VALUES (?, ?, ?, ?, 'PROCESSING', ?, ?)
   `).bind(
     event.providerEventId,
     event.payloadHash,
@@ -207,14 +207,24 @@ async function receiveWebhook(request, env) {
     timestamp,
   ).run();
 
-  if (result.meta.changes === 0) {
+  if (Number(result?.meta?.changes ?? 0) === 0) {
     const existing = await env.DB.prepare(
       'SELECT status FROM message_events WHERE provider_event_id = ?',
     ).bind(event.providerEventId).first();
-    await env.DB.prepare(
-      'UPDATE message_events SET last_seen_at = ?, status = CASE WHEN status = \'FAILED\' THEN \'PROCESSING\' ELSE status END WHERE provider_event_id = ?',
-    ).bind(timestamp, event.providerEventId).run();
-    if (existing?.status === 'PROCESSED') return json({ ok: true, duplicate: true });
+    if (existing?.status === 'PROCESSED' || existing?.status === 'PROCESSING') {
+      return json({ ok: true, duplicate: true, inProgress: existing.status === 'PROCESSING' });
+    }
+
+    // Claim a failed or legacy RECEIVED event with compare-and-set semantics.
+    // Concurrent webhook deliveries cannot both enter the side-effecting path.
+    const retryClaim = await env.DB.prepare(`
+      UPDATE message_events
+      SET status = 'PROCESSING', last_seen_at = ?
+      WHERE provider_event_id = ? AND status IN ('FAILED', 'RECEIVED')
+    `).bind(timestamp, event.providerEventId).run();
+    if (Number(retryClaim?.meta?.changes ?? 0) !== 1) {
+      return json({ ok: true, duplicate: true, inProgress: true });
+    }
   }
 
   try {
