@@ -93,6 +93,7 @@ test('records FAILED when the provider client throws', async () => {
     outboundMessageId: 'message-2',
     leaseToken: 'lease-2',
     status: 'FAILED',
+    retryable: true,
     errorCode: 'META_4',
     errorMessage: 'Rate limit reached',
   });
@@ -170,4 +171,38 @@ test('does not record FAILED after Meta accepted but result persistence failed',
   assert.equal(result.reason, 'provider_accepted_result_not_persisted');
   assert.equal(providerCalls, 1);
   assert.equal(recordCalls, 1);
+});
+
+
+test('marks permanent provider rejection as non-retryable', async () => {
+  let recorded;
+  const result = await dispatchOutboundMessage({
+    input: { outboundMessageId: 'message-auth' },
+    env: { WHATSAPP_SEND_ENABLED: 'true' },
+    content: { body: 'بيانات الكارت' },
+    client: {
+      sendText: async () => {
+        throw Object.assign(new Error('Invalid OAuth access token'), {
+          status: 401,
+          retryable: false,
+          outcomeUnknown: false,
+        });
+      },
+      sendImage: async () => {},
+    },
+    claim: async () => ({ kind: 'claimed', message: {
+      id: 'message-auth',
+      kind: 'CUSTOMER_TEXT',
+      recipient_provider_user_id: '201000000000',
+      lease_token: 'lease-auth',
+    } }),
+    recordResult: async (input) => {
+      recorded = input;
+      return { kind: 'recorded', status: 'FAILED' };
+    },
+  });
+
+  assert.equal(result.kind, 'failed');
+  assert.equal(recorded.status, 'FAILED');
+  assert.equal(recorded.retryable, false);
 });
