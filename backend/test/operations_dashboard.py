@@ -29,7 +29,7 @@ with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
             ('attempt-4', 'message-sent', 1, 'lease-sent', 'SENT', None, '2026-05-01T00:02:00Z'),
         ],
     )
-    conn.execute("UPDATE outbound_messages SET delivery_uncertain=1 WHERE id='message-failed'")
+    conn.execute("UPDATE outbound_messages SET delivery_uncertain=1, retryable=0 WHERE id='message-failed'")
     conn.commit()
 
     timestamp = '2026-05-01T00:03:00Z'
