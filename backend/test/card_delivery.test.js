@@ -132,3 +132,32 @@ test('runs the Composer only after claiming and never passes ciphertext to the p
     },
   ]);
 });
+
+
+test('does not report SENT when the provider accepted but the lease-bound result was not recorded', async () => {
+  let providerCalls = 0;
+  let recordCalls = 0;
+  const result = await dispatchOutboundMessage({
+    input: { outboundMessageId: message.id },
+    env: { WHATSAPP_SEND_ENABLED: 'true' },
+    content: { body: 'بيانات الكارت' },
+    client: {
+      sendText: async () => {
+        providerCalls++;
+        return { providerMessageId: 'wamid-accepted' };
+      },
+      sendImage: async () => {},
+    },
+    claim: async () => ({ kind: 'claimed', message }),
+    recordResult: async () => {
+      recordCalls++;
+      return { kind: 'lease_lost' };
+    },
+  });
+
+  assert.equal(result.kind, 'unknown');
+  assert.equal(result.reason, 'provider_accepted_result_not_persisted');
+  assert.deepEqual(result.recorded, { kind: 'lease_lost' });
+  assert.equal(providerCalls, 1);
+  assert.equal(recordCalls, 1);
+});
