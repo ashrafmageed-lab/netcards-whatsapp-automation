@@ -8,6 +8,7 @@ ROOT = Path(__file__).parents[1]
 SCHEMA = (ROOT / 'migrations/0001_initial.sql').read_text()
 MIGRATION_2 = (ROOT / 'migrations/0002_conversation_sessions.sql').read_text()
 MIGRATION_3 = (ROOT / 'migrations/0003_outbound_delivery_queue.sql').read_text()
+MIGRATION_4 = (ROOT / 'migrations/0004_ambiguous_delivery_quarantine.sql').read_text()
 
 with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
     path = db_file.name
@@ -15,6 +16,7 @@ with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
     setup.executescript(SCHEMA)
     setup.executescript(MIGRATION_2)
     setup.executescript(MIGRATION_3)
+    setup.executescript(MIGRATION_4)
     setup.execute("INSERT INTO categories(id, name, created_at, updated_at) VALUES ('daily', 'Daily', '2026-01-01', '2026-01-01')")
     setup.execute("INSERT INTO customers(id, provider_user_id, created_at, updated_at) VALUES ('customer-1', 'wa-1', '2026-01-01', '2026-01-01')")
     setup.execute("INSERT INTO orders(id, customer_id, category_id, payment_method_claim, status, idempotency_key, created_at, updated_at) VALUES ('order-1', 'customer-1', 'daily', 'CASH', 'ISSUED', 'key-1', '2026-01-01', '2026-01-01')")
