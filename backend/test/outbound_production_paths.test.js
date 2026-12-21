@@ -115,7 +115,7 @@ test('production enqueue, claim, and UNKNOWN result quarantine use the actual D1
   const messageState = sqlite.prepare(
     'SELECT status, delivery_uncertain, retryable, lease_token, attempts FROM outbound_messages WHERE id = ?',
   ).get(textMessage.id);
-  assert.deepEqual(messageState, {
+  assert.deepEqual({ ...messageState }, {
     status: 'FAILED',
     delivery_uncertain: 1,
     retryable: 0,
@@ -182,7 +182,7 @@ test('production claim quarantines an expired in-flight lease instead of reclaim
   const state = sqlite.prepare(
     'SELECT status, delivery_uncertain, retryable, attempts, lease_token, last_error FROM outbound_messages WHERE id = ?',
   ).get(message.id);
-  assert.deepEqual(state, {
+  assert.deepEqual({ ...state }, {
     status: 'FAILED',
     delivery_uncertain: 1,
     retryable: 0,
@@ -194,7 +194,7 @@ test('production claim quarantines an expired in-flight lease instead of reclaim
   const attempt = sqlite.prepare(
     'SELECT status, delivery_uncertain, retryable, error_code FROM outbound_attempts WHERE outbound_message_id = ?',
   ).get(message.id);
-  assert.deepEqual(attempt, {
+  assert.deepEqual({ ...attempt }, {
     status: 'FAILED',
     delivery_uncertain: 1,
     retryable: 0,
