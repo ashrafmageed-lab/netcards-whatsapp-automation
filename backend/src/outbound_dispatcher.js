@@ -73,6 +73,7 @@ export async function dispatchOutboundMessage({
       outboundMessageId: message.id,
       leaseToken: message.lease_token,
       status: outcomeUnknown ? 'UNKNOWN' : 'FAILED',
+      retryable: error?.retryable === true,
       errorCode: providerErrorCode(error),
       errorMessage: error?.message,
     }, env, timestamp);
