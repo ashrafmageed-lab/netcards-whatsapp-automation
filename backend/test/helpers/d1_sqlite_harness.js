@@ -18,21 +18,25 @@ export function createD1Harness({ includeIssuedOrder = true } = {}) {
 
   const DB = {
     prepare(sql) {
+      function bound(...values) {
+        return {
+          async run() {
+            const result = sqlite.prepare(sql).run(...values);
+            return { meta: { changes: Number(result.changes) } };
+          },
+          async first() {
+            return sqlite.prepare(sql).get(...values) ?? null;
+          },
+          async all() {
+            return { results: sqlite.prepare(sql).all(...values) };
+          },
+        };
+      }
       return {
-        bind(...values) {
-          return {
-            async run() {
-              const result = sqlite.prepare(sql).run(...values);
-              return { meta: { changes: Number(result.changes) } };
-            },
-            async first() {
-              return sqlite.prepare(sql).get(...values) ?? null;
-            },
-            async all() {
-              return { results: sqlite.prepare(sql).all(...values) };
-            },
-          };
-        },
+        bind(...values) { return bound(...values); },
+        async run() { return bound().run(); },
+        async first() { return bound().first(); },
+        async all() { return bound().all(); },
       };
     },
     async batch(statements) {
