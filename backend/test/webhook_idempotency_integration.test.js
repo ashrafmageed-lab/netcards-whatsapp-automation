@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import worker from '../src/index.js';
 import { createD1Harness } from './helpers/d1_sqlite_harness.js';
 
@@ -27,6 +28,19 @@ function webhookRequest() {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(incomingMessage),
+  });
+}
+
+function signedWebhookRequest(secret) {
+  const rawBody = JSON.stringify(incomingMessage);
+  const signature = `sha256=${createHmac('sha256', secret).update(rawBody).digest('hex')}`;
+  return new Request('https://example.test/webhooks/whatsapp', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-hub-signature-256': signature,
+    },
+    body: rawBody,
   });
 }
 
@@ -107,5 +121,37 @@ test('worker.fetch returns a processed duplicate without repeating conversation 
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM message_events').get().count, 1);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_RECEIVED'").get().count, 1);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM conversation_sessions').get().count, 1);
+  sqlite.close();
+});
+
+
+test('worker.fetch rejects an invalid Meta signature before persisting the event', async () => {
+  const { env, sqlite } = createD1Harness();
+  env.WHATSAPP_APP_SECRET = 'test-app-secret';
+
+  const response = await worker.fetch(new Request('https://example.test/webhooks/whatsapp', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-hub-signature-256': 'sha256=invalid' },
+    body: JSON.stringify(incomingMessage),
+  }), env);
+
+  assert.equal(response.status, 401);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM message_events').get().count, 0);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM audit_logs').get().count, 0);
+  sqlite.close();
+});
+
+test('worker.fetch accepts a valid Meta signature and processes the event', async () => {
+  const { env, sqlite } = createD1Harness();
+  env.WHATSAPP_APP_SECRET = 'test-app-secret';
+
+  const response = await worker.fetch(signedWebhookRequest(env.WHATSAPP_APP_SECRET), env);
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.recorded, true);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM message_events').get().count, 1);
+  assert.equal(sqlite.prepare("SELECT status FROM message_events WHERE provider_event_id = 'message:wamid.webhook-idempotency-1'").get().status, 'PROCESSED');
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_RECEIVED'").get().count, 1);
   sqlite.close();
 });
