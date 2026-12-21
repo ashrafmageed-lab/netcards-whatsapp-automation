@@ -10,7 +10,7 @@ const reservation = {
   idempotencyKey: 'request-1',
 };
 
-test('production reserveCard preserves idempotency and never reserves one card twice', async () => {
+test('production reserveCard preserves idempotency and rejects a second request after stock is reserved', async () => {
   const { env, sqlite } = createD1Harness({ includeIssuedOrder: false });
   seedAvailableCard(sqlite);
 
