@@ -286,5 +286,11 @@ export async function commitConversationEvent(event, env, timestamp, token) {
       if (!String(error?.message ?? '').includes('conversation_')) throw error;
     }
   }
+  // No side effects survived the failed CAS batches. Expire this claim so a
+  // provider retry can recover it immediately instead of receiving an active-lease 200.
+  await env.DB.prepare(`
+    UPDATE message_events SET processing_lease_expires_at = ?
+    WHERE provider_event_id = ? AND status = 'PROCESSING' AND processing_token = ?
+  `).bind(timestamp, event.providerEventId, token).run();
   return { kind: 'retry_later' };
 }
