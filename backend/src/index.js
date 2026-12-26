@@ -1,4 +1,5 @@
 import { normalizeWebhookEvent, normalizeWebhookEvents } from './whatsapp.js';
+import { claimWebhookEvent, commitConversationEvent } from './conversation_transaction.js';
 import { applyDeliveryStatus } from './delivery_status.js';
 import { sha256Hex, timingSafeEqual, verifyMetaSignature } from './security.js';
 import {
@@ -44,125 +45,6 @@ function now() {
   return new Date().toISOString();
 }
 
-const SESSION_TTL_MS = 30 * 60 * 1000;
-
-function expiresAt(timestamp) {
-  return new Date(Date.parse(timestamp) + SESSION_TTL_MS).toISOString();
-}
-
-async function loadAvailableCategories(env) {
-  const result = await env.DB.prepare(`
-    SELECT c.id, c.name,
-      COALESCE(SUM(CASE WHEN cards.status = 'AVAILABLE' THEN 1 ELSE 0 END), 0) AS available_count
-    FROM categories c
-    LEFT JOIN cards ON cards.category_id = c.id
-    WHERE c.active = 1
-    GROUP BY c.id
-    HAVING available_count > 0
-    ORDER BY c.sort_order ASC, c.id ASC
-  `).all();
-  return result.results;
-}
-
-async function upsertCustomerAndLoadSession(event, env, timestamp) {
-  const customerId = `customer_${crypto.randomUUID()}`;
-  await env.DB.prepare(`
-    INSERT INTO customers(id, provider_user_id, wa_id, display_name, last_seen_at, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(provider_user_id) DO UPDATE SET
-      wa_id = COALESCE(excluded.wa_id, customers.wa_id),
-      display_name = COALESCE(excluded.display_name, customers.display_name),
-      last_seen_at = excluded.last_seen_at,
-      updated_at = excluded.updated_at
-  `).bind(
-    customerId,
-    event.providerUserId,
-    event.waId,
-    event.displayName,
-    timestamp,
-    timestamp,
-    timestamp,
-  ).run();
-
-  const customer = await env.DB.prepare(
-    'SELECT id FROM customers WHERE provider_user_id = ?',
-  ).bind(event.providerUserId).first();
-  if (!customer) throw new Error('customer_upsert_failed');
-
-  const session = await env.DB.prepare(`
-    SELECT customer_id, state, selected_category_id, payment_method_claim, expires_at
-    FROM conversation_sessions WHERE customer_id = ?
-  `).bind(customer.id).first();
-  return { customerId: customer.id, session };
-}
-
-async function saveSession(env, customerId, state, selectedCategoryId, paymentMethodClaim, timestamp) {
-  await env.DB.prepare(`
-    INSERT INTO conversation_sessions(
-      customer_id, state, selected_category_id, payment_method_claim, expires_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?)
-    ON CONFLICT(customer_id) DO UPDATE SET
-      state = excluded.state,
-      selected_category_id = excluded.selected_category_id,
-      payment_method_claim = excluded.payment_method_claim,
-      expires_at = excluded.expires_at,
-      updated_at = excluded.updated_at
-  `).bind(
-    customerId,
-    state,
-    selectedCategoryId,
-    paymentMethodClaim,
-    expiresAt(timestamp),
-    timestamp,
-  ).run();
-}
-
-async function processConversation(event, env, timestamp) {
-  if (!event.providerUserId || event.eventType !== 'message.text') return null;
-
-  const { customerId, session } = await upsertCustomerAndLoadSession(event, env, timestamp);
-  const expired = session?.expires_at && Date.parse(session.expires_at) <= Date.parse(timestamp);
-  const state = expired ? SESSION_STATES.START : session?.state ?? SESSION_STATES.START;
-  const text = event.messageText ?? '';
-
-  if (isResetCommand(text)) {
-    await saveSession(env, customerId, SESSION_STATES.START, null, null, timestamp);
-    return { state: SESSION_STATES.START, replyPreview: 'تم إلغاء الجلسة. أرسل «ابدأ» لعرض الفئات.' };
-  }
-
-  if (state === SESSION_STATES.START || isStartCommand(text)) {
-    const categories = await loadAvailableCategories(env);
-    await saveSession(env, customerId, SESSION_STATES.SELECT_CATEGORY, null, null, timestamp);
-    return { state: SESSION_STATES.SELECT_CATEGORY, replyPreview: categoryMenu(categories) };
-  }
-
-  if (state === SESSION_STATES.SELECT_CATEGORY) {
-    const categories = await loadAvailableCategories(env);
-    const selected = parseCategorySelection(text, categories);
-    if (!selected) {
-      return { state, replyPreview: `اختيار غير مفهوم.\n${categoryMenu(categories)}` };
-    }
-    await saveSession(env, customerId, SESSION_STATES.PAYMENT_METHOD, selected.id, null, timestamp);
-    return { state: SESSION_STATES.PAYMENT_METHOD, replyPreview: `اخترت فئة ${selected.name}.\n${paymentMenu()}` };
-  }
-
-  if (state === SESSION_STATES.PAYMENT_METHOD) {
-    const paymentMethod = parsePaymentMethod(text);
-    if (!paymentMethod) return { state, replyPreview: paymentMenu() };
-    const category = await env.DB.prepare('SELECT id, name FROM categories WHERE id = ?')
-      .bind(session.selected_category_id).first();
-    if (!category) {
-      await saveSession(env, customerId, SESSION_STATES.START, null, null, timestamp);
-      return { state: SESSION_STATES.START, replyPreview: 'الفئة لم تعد متاحة. أرسل «ابدأ» للمحاولة من جديد.' };
-    }
-    await saveSession(env, customerId, SESSION_STATES.CONFIRM, category.id, paymentMethod, timestamp);
-    return { state: SESSION_STATES.CONFIRM, replyPreview: confirmationMessage(category, paymentMethod) };
-  }
-
-  await saveSession(env, customerId, SESSION_STATES.START, null, null, timestamp);
-  return { state: SESSION_STATES.START, replyPreview: 'أرسل «ابدأ» لبدء محادثة جديدة.' };
-}
-
 async function verifyWebhook(request, env) {
   const mode = new URL(request.url).searchParams.get('hub.mode');
   const token = new URL(request.url).searchParams.get('hub.verify_token');
@@ -177,88 +59,66 @@ async function verifyWebhook(request, env) {
 }
 
 async function processSingleWebhookEvent(event, rawBody, env, timestamp) {
-  const inserted = await env.DB.prepare(`
-    INSERT OR IGNORE INTO message_events
-      (provider_event_id, payload_hash, event_type, payload_json, status, first_seen_at, last_seen_at)
-    VALUES (?, ?, ?, ?, 'PROCESSING', ?, ?)
-  `).bind(
-    event.providerEventId,
-    event.payloadHash,
-    event.eventType,
-    rawBody,
-    timestamp,
-    timestamp,
-  ).run();
-
-  if (Number(inserted?.meta?.changes ?? 0) === 0) {
-    const existing = await env.DB.prepare(
-      'SELECT payload_hash, status FROM message_events WHERE provider_event_id = ?',
-    ).bind(event.providerEventId).first();
-
-    if (!existing) return { error: 'event_state_unavailable', httpStatus: 503, providerEventId: event.providerEventId };
-    if (existing.payload_hash !== event.payloadHash) {
-      console.warn('webhook_event_id_payload_conflict', event.providerEventId);
-      return { error: 'event_id_payload_conflict', httpStatus: 409, providerEventId: event.providerEventId };
-    }
-
-    await env.DB.prepare(
-      'UPDATE message_events SET last_seen_at = ? WHERE provider_event_id = ?',
-    ).bind(timestamp, event.providerEventId).run();
-
-    if (existing.status === 'PROCESSED' || existing.status === 'PROCESSING') {
-      return {
-        ok: true,
-        duplicate: true,
-        inProgress: existing.status === 'PROCESSING',
-        providerEventId: event.providerEventId,
-      };
-    }
-    if (existing.status === 'FAILED' || existing.status === 'RECEIVED') {
-      return {
-        ok: true,
-        duplicate: true,
-        quarantined: true,
-        status: existing.status,
-        httpStatus: existing.status === 'RECEIVED' ? 202 : 200,
-        providerEventId: event.providerEventId,
-      };
-    }
+  const claim = await claimWebhookEvent(event, rawBody, env, timestamp);
+  if (claim.kind === 'payload_conflict') {
+    console.warn('webhook_event_id_payload_conflict', event.providerEventId);
+    return { error: 'event_id_payload_conflict', httpStatus: 409, providerEventId: event.providerEventId };
+  }
+  if (claim.kind === 'unavailable') {
     return { error: 'event_state_unavailable', httpStatus: 503, providerEventId: event.providerEventId };
+  }
+  if (claim.kind === 'duplicate') {
+    return { ok: true, duplicate: true, inProgress: claim.inProgress === true, providerEventId: event.providerEventId };
+  }
+  if (claim.kind === 'quarantined') {
+    return {
+      ok: true, duplicate: true, quarantined: true, status: claim.status,
+      httpStatus: claim.status === 'RECEIVED' ? 202 : 200, providerEventId: event.providerEventId,
+    };
   }
 
   try {
+    if (event.eventType === 'message.text' && event.providerUserId) {
+      const committed = await commitConversationEvent(event, env, timestamp, claim.token);
+      if (committed.kind === 'lease_lost') {
+        return { ok: true, duplicate: true, inProgress: true, providerEventId: event.providerEventId };
+      }
+      if (committed.kind === 'retry_later') {
+        return { error: 'conversation_processing_deferred', httpStatus: 503, providerEventId: event.providerEventId };
+      }
+      return {
+        ok: true, recorded: true, providerEventId: event.providerEventId,
+        conversation: committed.conversation, delivery: null,
+      };
+    }
+
     await env.DB.prepare(`
       INSERT INTO audit_logs(actor_type, actor_id, action, entity_type, entity_id, details_json, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).bind(
-      'WHATSAPP',
-      event.providerUserId,
-      'WEBHOOK_RECEIVED',
-      'MESSAGE_EVENT',
-      event.providerEventId,
-      JSON.stringify({ eventType: event.eventType }),
-      timestamp,
+      'WHATSAPP', event.providerUserId, 'WEBHOOK_RECEIVED', 'MESSAGE_EVENT',
+      event.providerEventId, JSON.stringify({ eventType: event.eventType }), timestamp,
     ).run();
 
-    let conversation = null;
     let delivery = null;
-    if (event.deliveryStatus) {
-      delivery = await applyDeliveryStatus(event, env, timestamp);
-    } else if (event.eventType.startsWith('message.')) {
-      conversation = await processConversation(event, env, timestamp);
-    }
+    if (event.deliveryStatus) delivery = await applyDeliveryStatus(event, env, timestamp);
 
-    const completed = await env.DB.prepare(
-      "UPDATE message_events SET status = 'PROCESSED', processed_at = ? WHERE provider_event_id = ? AND status = 'PROCESSING'",
-    ).bind(timestamp, event.providerEventId).run();
+    const completed = await env.DB.prepare(`
+      UPDATE message_events
+      SET status = 'PROCESSED', processed_at = ?,
+          processing_token = NULL, processing_lease_expires_at = NULL
+      WHERE provider_event_id = ? AND status = 'PROCESSING' AND processing_token = ?
+    `).bind(timestamp, event.providerEventId, claim.token).run();
     if (Number(completed?.meta?.changes ?? 0) !== 1) {
-      throw new Error('webhook_processing_claim_lost');
+      return { ok: true, duplicate: true, inProgress: true, providerEventId: event.providerEventId };
     }
-    return { ok: true, recorded: true, providerEventId: event.providerEventId, conversation, delivery };
+    return { ok: true, recorded: true, providerEventId: event.providerEventId, conversation: null, delivery };
   } catch (error) {
-    await env.DB.prepare(
-      "UPDATE message_events SET status = 'FAILED' WHERE provider_event_id = ? AND status = 'PROCESSING'",
-    ).bind(event.providerEventId).run();
+    await env.DB.prepare(`
+      UPDATE message_events
+      SET status = 'FAILED', processing_token = NULL, processing_lease_expires_at = NULL
+      WHERE provider_event_id = ? AND status = 'PROCESSING' AND processing_token = ?
+    `).bind(event.providerEventId, claim.token).run();
     throw error;
   }
 }
@@ -507,7 +367,6 @@ export {
   listInventory,
   normalizeWebhookEvent,
   normalizeWebhookEvents,
-  processConversation,
   confirmOrder,
   confirmReservedOrder,
   claimOutbound,

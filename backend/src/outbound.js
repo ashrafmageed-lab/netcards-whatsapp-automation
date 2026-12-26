@@ -149,7 +149,7 @@ export async function claimOutboundMessage(input, env, timestamp = new Date().to
   }
 
   const message = await env.DB.prepare(`
-    SELECT id, order_id, recipient_provider_user_id, kind, status, attempts, max_attempts, delivery_uncertain, retryable, next_attempt_at, dead_lettered_at, lease_token, lease_expires_at
+    SELECT id, order_id, recipient_provider_user_id, kind, body, source_event_id, status, attempts, max_attempts, delivery_uncertain, retryable, next_attempt_at, dead_lettered_at, lease_token, lease_expires_at
     FROM outbound_messages WHERE id = ?
   `).bind(input.outboundMessageId).first();
   return { kind: 'claimed', message };

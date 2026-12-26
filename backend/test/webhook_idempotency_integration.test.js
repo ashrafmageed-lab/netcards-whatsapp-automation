@@ -80,6 +80,8 @@ test('only one of two concurrent deliveries of a new event is processed', async 
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_RECEIVED'").get().count, 1);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM customers WHERE provider_user_id = '201000000000'").get().count, 1);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM conversation_sessions').get().count, 1);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM outbound_messages WHERE source_event_id = ?').get('message:wamid.webhook-idempotency-1').count, 1);
+  assert.match(sqlite.prepare('SELECT body FROM outbound_messages WHERE source_event_id = ?').get('message:wamid.webhook-idempotency-1').body, /اختر فئة الكارت/);
   sqlite.close();
 });
 
@@ -100,6 +102,7 @@ test('same provider event id with a different payload is rejected without side e
   assert.equal(sqlite.prepare("SELECT payload_hash FROM message_events WHERE provider_event_id = 'message:wamid.webhook-idempotency-1'").get().payload_hash, payloadHash(incomingMessage));
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_RECEIVED'").get().count, 1);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM conversation_sessions').get().count, 1);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM outbound_messages WHERE source_event_id IS NOT NULL').get().count, 1);
   sqlite.close();
 });
 
@@ -247,6 +250,7 @@ test('worker.fetch processes every message in a batched Meta webhook independent
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM customers').get().count, 2);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM conversation_sessions').get().count, 2);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_RECEIVED'").get().count, 2);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM outbound_messages WHERE source_event_id IS NOT NULL').get().count, 2);
   sqlite.close();
 });
 
@@ -304,5 +308,56 @@ test('same message remains an idempotent duplicate when redelivered in a differe
   assert.equal(expandedBody.duplicates, 1);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM message_events').get().count, 2);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_RECEIVED'").get().count, 2);
+  sqlite.close();
+});
+
+
+test('expired fenced PROCESSING event is reclaimed and queues exactly one conversation reply', async () => {
+  const { env, sqlite } = createWebhookHarness();
+  enableUnsignedTestMode(env);
+  const hash = payloadHash(incomingMessage);
+  sqlite.prepare(`
+    INSERT INTO message_events(
+      provider_event_id, payload_hash, event_type, payload_json, status,
+      first_seen_at, last_seen_at, processing_token, processing_lease_expires_at,
+      processing_attempts, conversation_required
+    ) VALUES (?, ?, 'message.text', ?, 'PROCESSING', ?, ?, 'old-token',
+      '2026-04-01T00:00:00.000Z', 1, 1)
+  `).run(
+    'message:wamid.webhook-idempotency-1', hash, JSON.stringify(incomingMessage),
+    '2026-04-01T00:00:00.000Z', '2026-04-01T00:00:00.000Z',
+  );
+  const response = await worker.fetch(webhookRequest(), env);
+  const body = await response.json();
+  const event = sqlite.prepare(
+    'SELECT status, processing_attempts, processing_token FROM message_events WHERE provider_event_id = ?',
+  ).get('message:wamid.webhook-idempotency-1');
+  assert.equal(response.status, 200);
+  assert.equal(body.recorded, true);
+  assert.equal(event.status, 'PROCESSED');
+  assert.equal(event.processing_attempts, 2);
+  assert.equal(event.processing_token, null);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM outbound_messages WHERE source_event_id = ?').get('message:wamid.webhook-idempotency-1').count, 1);
+  sqlite.close();
+});
+
+test('legacy PROCESSING event without a fencing lease is not reclaimed blindly', async () => {
+  const { env, sqlite } = createWebhookHarness();
+  enableUnsignedTestMode(env);
+  const hash = payloadHash(incomingMessage);
+  sqlite.prepare(`
+    INSERT INTO message_events(
+      provider_event_id, payload_hash, event_type, payload_json, status, first_seen_at, last_seen_at
+    ) VALUES (?, ?, 'message.text', ?, 'PROCESSING', ?, ?)
+  `).run(
+    'message:wamid.webhook-idempotency-1', hash, JSON.stringify(incomingMessage),
+    '2026-04-01T00:00:00.000Z', '2026-04-01T00:00:00.000Z',
+  );
+  const response = await worker.fetch(webhookRequest(), env);
+  const body = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(body.duplicate, true);
+  assert.equal(body.inProgress, true);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM customers').get().count, 0);
   sqlite.close();
 });
