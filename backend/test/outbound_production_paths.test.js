@@ -213,3 +213,38 @@ test('production result recording leaves both records unchanged when the attempt
   });
   sqlite.close();
 });
+
+
+test('schema v5 adds bounded retry metadata without changing existing outbound safety fields', async () => {
+  const { env, sqlite } = createD1Harness();
+  const timestamp = '2026-04-01T00:00:00.000Z';
+
+  const version = sqlite.prepare(
+    "SELECT value FROM schema_metadata WHERE key = 'schema_version'",
+  ).get();
+  assert.equal(version.value, '5');
+
+  sqlite.prepare(`
+    INSERT INTO outbound_messages(
+      id, order_id, recipient_provider_user_id, kind, status, attempts, created_at, updated_at
+    ) VALUES ('outbound-v5', 'order-1', 'wa-user-1', 'CUSTOMER_TEXT', 'PENDING', 0, ?, ?)
+  `).run(timestamp, timestamp);
+
+  const message = sqlite.prepare(`
+    SELECT next_attempt_at, max_attempts, dead_lettered_at, delivery_uncertain, retryable
+    FROM outbound_messages WHERE id = 'outbound-v5'
+  `).get();
+  assert.deepEqual({ ...message }, {
+    next_attempt_at: null,
+    max_attempts: 5,
+    dead_lettered_at: null,
+    delivery_uncertain: 0,
+    retryable: 1,
+  });
+
+  assert.equal(
+    sqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'index' AND name = 'idx_outbound_retry_due'").get().count,
+    1,
+  );
+  sqlite.close();
+});
