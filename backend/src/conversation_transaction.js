@@ -230,7 +230,7 @@ export async function commitConversationEvent(event, env, timestamp, token) {
           JOIN customers c ON c.id = s.customer_id
           WHERE c.provider_user_id = ? AND s.revision = ? AND s.last_event_id IS ?
         )
-    `).bind(event.providerUserId, event.providerEventId, token, event.providerUserId, targetRevision);
+    `).bind(event.providerUserId, event.providerEventId, token, event.providerUserId, targetRevision, plan.persistSession ? event.providerEventId : (context.lastEventId ?? null));
 
     const reply = env.DB.prepare(`
       INSERT INTO outbound_messages(
