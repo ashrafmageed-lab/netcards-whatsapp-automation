@@ -2,6 +2,7 @@ import { normalizeWebhookEvent, normalizeWebhookEvents } from './whatsapp.js';
 import { claimWebhookEvent, commitConversationEvent } from './conversation_transaction.js';
 import { applyDeliveryStatus } from './delivery_status.js';
 import { sha256Hex, timingSafeEqual, verifyMetaSignature } from './security.js';
+import { assertProductionSafeConfig, loadRuntimeConfig } from './runtime_config.js';
 import { confirmOrder, reserveCard } from './orders.js';
 import { claimOutboundMessage, recordOutboundResult } from './outbound.js';
 import {
@@ -302,6 +303,8 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     try {
+      const runtimeConfig = loadRuntimeConfig(env);
+      assertProductionSafeConfig(runtimeConfig);
       if (request.method === 'GET' && url.pathname === '/health') {
         return json({ ok: true, service: 'netcards-backend', phase: 'phase-6-operations-dashboard' });
       }
