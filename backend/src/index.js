@@ -196,8 +196,8 @@ async function receiveWebhook(request, env) {
   const timestamp = now();
   const result = await env.DB.prepare(`
     INSERT OR IGNORE INTO message_events
-      (provider_event_id, payload_hash, event_type, payload_json, first_seen_at, last_seen_at)
-    VALUES (?, ?, ?, ?, ?, ?)
+      (provider_event_id, payload_hash, event_type, payload_json, status, first_seen_at, last_seen_at)
+    VALUES (?, ?, ?, ?, 'PROCESSING', ?, ?)
   `).bind(
     event.providerEventId,
     event.payloadHash,
@@ -207,14 +207,37 @@ async function receiveWebhook(request, env) {
     timestamp,
   ).run();
 
-  if (result.meta.changes === 0) {
+  if (Number(result?.meta?.changes ?? 0) === 0) {
     const existing = await env.DB.prepare(
-      'SELECT status FROM message_events WHERE provider_event_id = ?',
+      'SELECT payload_hash, status FROM message_events WHERE provider_event_id = ?',
     ).bind(event.providerEventId).first();
-    await env.DB.prepare(
-      'UPDATE message_events SET last_seen_at = ?, status = CASE WHEN status = \'FAILED\' THEN \'PROCESSING\' ELSE status END WHERE provider_event_id = ?',
-    ).bind(timestamp, event.providerEventId).run();
-    if (existing?.status === 'PROCESSED') return json({ ok: true, duplicate: true });
+
+    if (!existing) {
+      return json({ error: 'event_state_unavailable' }, 503);
+    }
+
+    if (existing.payload_hash !== event.payloadHash) {
+      console.warn('webhook_event_id_payload_conflict', event.providerEventId);
+      return json({ error: 'event_id_payload_conflict' }, 409);
+    }
+
+    if (existing.status === 'PROCESSED' || existing.status === 'PROCESSING') {
+      return json({ ok: true, duplicate: true, inProgress: existing.status === 'PROCESSING' });
+    }
+
+    // A failed event may already have applied database side effects.
+    // Quarantine it instead of replaying the message automatically.
+    if (existing.status === 'FAILED') {
+      return json({ ok: true, duplicate: true, quarantined: true, status: 'FAILED' });
+    }
+
+    if (existing.status === 'RECEIVED') {
+      // A legacy RECEIVED event may have partial side effects from a stopped worker.
+      // Quarantine it instead of replaying it without an idempotent side-effect ledger.
+      return json({ ok: true, duplicate: true, quarantined: true, status: 'RECEIVED' }, 202);
+    }
+
+    return json({ error: 'event_state_unavailable' }, 503);
   }
 
   try {

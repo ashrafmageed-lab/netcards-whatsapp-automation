@@ -1,0 +1,144 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import worker from '../src/index.js';
+import { createD1Harness } from './helpers/d1_sqlite_harness.js';
+
+const incomingMessage = {
+  object: 'whatsapp_business_account',
+  entry: [{
+    id: 'entry-1',
+    changes: [{
+      field: 'messages',
+      value: {
+        contacts: [{ profile: { name: 'Test User' } }],
+        messages: [{
+          id: 'wamid.webhook-idempotency-1',
+          from: '201000000000',
+          type: 'text',
+          text: { body: 'ابدأ' },
+        }],
+      },
+    }],
+  }],
+};
+
+function webhookRequest(payload = incomingMessage) {
+  return new Request('https://example.test/webhooks/whatsapp', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+function enableUnsignedTestMode(env) {
+  env.ALLOW_UNSIGNED_WEBHOOKS = 'true';
+  return env;
+}
+
+function payloadHash(payload) {
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+async function readJson(response) {
+  return { status: response.status, body: await response.json() };
+}
+
+test('only one of two concurrent deliveries of a new event is processed', async () => {
+  const { env, sqlite } = createD1Harness();
+  enableUnsignedTestMode(env);
+
+  const responses = await Promise.all([
+    worker.fetch(webhookRequest(), env),
+    worker.fetch(webhookRequest(), env),
+  ]);
+  const results = await Promise.all(responses.map(readJson));
+
+  assert.deepEqual(results.map((result) => result.status), [200, 200]);
+  assert.equal(results.filter((result) => result.body.recorded === true).length, 1);
+  assert.equal(results.filter((result) => result.body.duplicate === true).length, 1);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM message_events').get().count, 1);
+  assert.equal(sqlite.prepare("SELECT status FROM message_events WHERE provider_event_id = 'message:wamid.webhook-idempotency-1'").get().status, 'PROCESSED');
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_RECEIVED'").get().count, 1);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM customers WHERE provider_user_id = '201000000000'").get().count, 1);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM conversation_sessions').get().count, 1);
+  sqlite.close();
+});
+
+test('same provider event id with a different payload is rejected without side effects', async () => {
+  const { env, sqlite } = createD1Harness();
+  enableUnsignedTestMode(env);
+
+  const first = await worker.fetch(webhookRequest(), env);
+  const changedPayload = structuredClone(incomingMessage);
+  changedPayload.entry[0].changes[0].value.messages[0].text.body = 'رسالة مختلفة';
+  const conflict = await worker.fetch(webhookRequest(changedPayload), env);
+  const conflictBody = await conflict.json();
+
+  assert.equal(first.status, 200);
+  assert.equal(conflict.status, 409);
+  assert.equal(conflictBody.error, 'event_id_payload_conflict');
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM message_events').get().count, 1);
+  assert.equal(sqlite.prepare("SELECT payload_hash FROM message_events WHERE provider_event_id = 'message:wamid.webhook-idempotency-1'").get().payload_hash, payloadHash(incomingMessage));
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_RECEIVED'").get().count, 1);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM conversation_sessions').get().count, 1);
+  sqlite.close();
+});
+
+test('FAILED events are quarantined and never replayed automatically', async () => {
+  const { env, sqlite } = createD1Harness();
+  enableUnsignedTestMode(env);
+  const hash = payloadHash(incomingMessage);
+
+  sqlite.prepare(
+    "INSERT INTO message_events(provider_event_id, payload_hash, event_type, payload_json, status, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, 'FAILED', ?, ?)",
+  ).run('message:wamid.webhook-idempotency-1', hash, 'message.text', JSON.stringify(incomingMessage),
+    '2026-04-01T00:00:00.000Z', '2026-04-01T00:00:00.000Z');
+  sqlite.prepare(
+    'INSERT INTO customers(id, provider_user_id, created_at, updated_at) VALUES (?, ?, ?, ?)',
+  ).run('customer-1', '201000000000', '2026-04-01T00:00:00.000Z', '2026-04-01T00:00:00.000Z');
+  sqlite.prepare(
+    'INSERT INTO conversation_sessions(customer_id, state, selected_category_id, payment_method_claim, expires_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run('customer-1', 'PAYMENT_METHOD', 'daily', 'CASH', '2026-04-01T01:00:00.000Z', '2026-04-01T00:00:00.000Z');
+  sqlite.prepare(
+    "INSERT INTO audit_logs(actor_type, actor_id, action, entity_type, entity_id, details_json, created_at) VALUES (?, ?, 'WEBHOOK_RECEIVED', ?, ?, ?, ?)",
+  ).run('WHATSAPP', '201000000000', 'MESSAGE_EVENT', 'message:wamid.webhook-idempotency-1', '{}', '2026-04-01T00:00:00.000Z');
+
+  const response = await worker.fetch(webhookRequest(), env);
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.duplicate, true);
+  assert.equal(body.quarantined, true);
+  assert.equal(body.status, 'FAILED');
+  assert.equal(sqlite.prepare("SELECT status FROM message_events WHERE provider_event_id = 'message:wamid.webhook-idempotency-1'").get().status, 'FAILED');
+  assert.equal(sqlite.prepare("SELECT state FROM conversation_sessions WHERE customer_id = 'customer-1'").get().state, 'PAYMENT_METHOD');
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_RECEIVED'").get().count, 1);
+  sqlite.close();
+});
+
+test('legacy RECEIVED events are quarantined and never replayed automatically', async () => {
+  const { env, sqlite } = createD1Harness();
+  enableUnsignedTestMode(env);
+  const hash = payloadHash(incomingMessage);
+
+  sqlite.prepare(
+    "INSERT INTO message_events(provider_event_id, payload_hash, event_type, payload_json, status, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, 'RECEIVED', ?, ?)",
+  ).run('message:wamid.webhook-idempotency-1', hash, 'message.text', JSON.stringify(incomingMessage),
+    '2026-04-01T00:00:00.000Z', '2026-04-01T00:00:00.000Z');
+
+  const responses = await Promise.all([
+    worker.fetch(webhookRequest(), env),
+    worker.fetch(webhookRequest(), env),
+  ]);
+  const results = await Promise.all(responses.map(readJson));
+
+  assert.deepEqual(results.map((result) => result.status), [202, 202]);
+  assert.equal(results.every((result) => result.body.quarantined === true), true);
+  assert.equal(results.every((result) => result.body.status === 'RECEIVED'), true);
+  assert.equal(sqlite.prepare("SELECT status FROM message_events WHERE provider_event_id = 'message:wamid.webhook-idempotency-1'").get().status, 'RECEIVED');
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_RECEIVED'").get().count, 0);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM customers').get().count, 0);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM conversation_sessions').get().count, 0);
+  sqlite.close();
+});
