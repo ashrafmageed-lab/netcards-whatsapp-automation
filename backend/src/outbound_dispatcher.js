@@ -12,7 +12,7 @@ export function buildProviderInput(message, content = {}) {
     return {
       kind: 'text',
       recipient,
-      body: requiredString(content.body ?? message.body, 'text_body'),
+      body: requiredString(content?.body ?? message.body, 'text_body'),
       previewUrl: content.previewUrl === true,
     };
   }

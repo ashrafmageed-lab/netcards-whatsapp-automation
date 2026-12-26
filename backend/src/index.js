@@ -2,16 +2,6 @@ import { normalizeWebhookEvent, normalizeWebhookEvents } from './whatsapp.js';
 import { claimWebhookEvent, commitConversationEvent } from './conversation_transaction.js';
 import { applyDeliveryStatus } from './delivery_status.js';
 import { sha256Hex, timingSafeEqual, verifyMetaSignature } from './security.js';
-import {
-  SESSION_STATES,
-  categoryMenu,
-  confirmationMessage,
-  isResetCommand,
-  isStartCommand,
-  parseCategorySelection,
-  parsePaymentMethod,
-  paymentMenu,
-} from './conversation.js';
 import { confirmOrder, reserveCard } from './orders.js';
 import { claimOutboundMessage, recordOutboundResult } from './outbound.js';
 import {

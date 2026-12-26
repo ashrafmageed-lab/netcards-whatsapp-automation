@@ -181,7 +181,7 @@ export async function commitConversationEvent(event, env, timestamp, token) {
       sessionWrite = env.DB.prepare(`
         UPDATE conversation_sessions
         SET state = ?, selected_category_id = ?, payment_method_claim = ?,
-            expires_at = ?, updated_at = ?, revision = revision + 1
+            expires_at = ?, updated_at = ?, revision = revision + 1, last_event_id = ?
         WHERE customer_id = (SELECT id FROM customers WHERE provider_user_id = ?)
           AND revision = ?
           AND EXISTS (
@@ -190,14 +190,14 @@ export async function commitConversationEvent(event, env, timestamp, token) {
           )
       `).bind(
         plan.state, plan.selectedCategoryId, plan.paymentMethodClaim, expiresAt(timestamp), timestamp,
-        event.providerUserId, context.revision, event.providerEventId, token,
+        event.providerEventId, event.providerUserId, context.revision, event.providerEventId, token,
       );
     } else if (plan.persistSession) {
       sessionWrite = env.DB.prepare(`
         INSERT INTO conversation_sessions(
-          customer_id, state, selected_category_id, payment_method_claim, expires_at, updated_at, revision
+          customer_id, state, selected_category_id, payment_method_claim, expires_at, updated_at, revision, last_event_id
         )
-        SELECT c.id, ?, ?, ?, ?, ?, 1 FROM customers c
+        SELECT c.id, ?, ?, ?, ?, ?, 1, ? FROM customers c
         WHERE c.provider_user_id = ?
           AND NOT EXISTS (SELECT 1 FROM conversation_sessions s WHERE s.customer_id = c.id)
           AND EXISTS (
@@ -206,18 +206,18 @@ export async function commitConversationEvent(event, env, timestamp, token) {
           )
       `).bind(
         plan.state, plan.selectedCategoryId, plan.paymentMethodClaim, expiresAt(timestamp), timestamp,
-        event.providerUserId, event.providerEventId, token,
+        event.providerEventId, event.providerUserId, event.providerEventId, token,
       );
     } else {
       sessionWrite = env.DB.prepare(`
         UPDATE conversation_sessions SET revision = revision
         WHERE customer_id = (SELECT id FROM customers WHERE provider_user_id = ?)
-          AND revision = ?
+          AND revision = ? AND last_event_id IS ?
           AND EXISTS (
             SELECT 1 FROM message_events
             WHERE provider_event_id = ? AND status = 'PROCESSING' AND processing_token = ?
           )
-      `).bind(event.providerUserId, context.revision, event.providerEventId, token);
+      `).bind(event.providerUserId, context.revision, context.lastEventId ?? null, event.providerEventId, token);
     }
 
     const markReady = env.DB.prepare(`
@@ -228,7 +228,7 @@ export async function commitConversationEvent(event, env, timestamp, token) {
         AND EXISTS (
           SELECT 1 FROM conversation_sessions s
           JOIN customers c ON c.id = s.customer_id
-          WHERE c.provider_user_id = ? AND s.revision = ?
+          WHERE c.provider_user_id = ? AND s.revision = ? AND s.last_event_id IS ?
         )
     `).bind(event.providerUserId, event.providerEventId, token, event.providerUserId, targetRevision);
 

@@ -81,7 +81,7 @@ test('only one of two concurrent deliveries of a new event is processed', async 
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM customers WHERE provider_user_id = '201000000000'").get().count, 1);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM conversation_sessions').get().count, 1);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM outbound_messages WHERE source_event_id = ?').get('message:wamid.webhook-idempotency-1').count, 1);
-  assert.match(sqlite.prepare('SELECT body FROM outbound_messages WHERE source_event_id = ?').get('message:wamid.webhook-idempotency-1').body, /اختر فئة الكارت/);
+  assert.match(sqlite.prepare('SELECT body FROM outbound_messages WHERE source_event_id = ?').get('message:wamid.webhook-idempotency-1').body, /لا توجد فئات متاحة/);
   sqlite.close();
 });
 

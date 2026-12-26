@@ -13,6 +13,7 @@ ALTER TABLE message_events ADD COLUMN conversation_committed INTEGER NOT NULL DE
 
 ALTER TABLE conversation_sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 0
   CHECK (revision >= 0);
+ALTER TABLE conversation_sessions ADD COLUMN last_event_id TEXT;
 
 ALTER TABLE outbound_messages ADD COLUMN body TEXT;
 ALTER TABLE outbound_messages ADD COLUMN source_event_id TEXT;
