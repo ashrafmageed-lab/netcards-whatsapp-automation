@@ -6,11 +6,6 @@ function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim() !== '';
 }
 
-function requireValue(env, key) {
-  if (!isNonEmptyString(env[key])) throw new Error(`${key.toLowerCase()}_required`);
-  return env[key].trim();
-}
-
 function optionalValue(env, key) {
   return isNonEmptyString(env[key]) ? env[key].trim() : null;
 }

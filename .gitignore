@@ -1,0 +1,28 @@
+# Secrets & environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.keystore
+*.jks
+
+# Local databases & backups
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.bak
+*.enc
+backups/
+
+# Dependencies & tooling
+node_modules/
+.wrangler/
+dist/
+build/
+__pycache__/
+*.pyc
+.DS_Store

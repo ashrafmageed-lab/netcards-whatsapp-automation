@@ -75,3 +75,27 @@
 ## معيار الانتقال التالي
 
 قبل تفعيل الإرسال الحقيقي يجب إضافة موصل WhatsApp Cloud API الرسمي خارج معاملات قاعدة البيانات، وإدارة الأسرار، واختبارات فشل الشبكة وإعادة التشغيل وانتهاء الـLease، وحماية تسليم بيانات الكارت، وقواعد القوالب بعد نافذة 24 ساعة، وبيئة staging منفصلة وموافقة مالك المشروع. لا يعني `ISSUED` أو `SENT` وحدهما إثبات وصول الكارت إلى العميل؛ يجب الاعتماد على Webhook حالة التسليم في مرحلة لاحقة.
+
+## تحديث المراحل بعد التدقيق (A / B / C / E1–E3)
+
+- **المرحلة A (`0584a73`)**:
+  - ربط `loadRuntimeConfig` و`assertProductionSafeConfig` داخل `backend/src/index.js` مع Fail-closed (`500 configuration_error`) واستخدام `return await` في كل مسارات `fetch()`.
+  - إضافة وحدة تشفير `AES-256-GCM` بإصدارات وتدوير مفاتيح (`backend/src/card_cipher.js`).
+  - توثيق `ORDER_RESERVED` في `audit_logs` داخل المعاملة الذرية ومعالجة تعارض `UNIQUE` المتزامن على `orders.idempotency_key` في `reserveCard`.
+  - فرض التحقق من `lease_token` في SQL والذاكرة داخل `card_delivery.js`.
+  - منع الكتابة فوق `last_error` عند وصول `FAILED` متأخر لرسالة حالتها `DELIVERED` أو `READ`.
+  - دعم دفعات Webhook الكاملة عبر `normalizeWebhookEvents`.
+- **المرحلة B (`4daada5`)**:
+  - إضافة الترحيل `0004_outbound_retry_backoff.sql` (يرفع `schema_version` إلى `4`) مع أعمدة `next_attempt_at`, `max_attempts`, `dead_lettered_at`.
+  - تطبيق Exponential Backoff ومنع المطالبة اللانهائية وإنهاء الأخطاء غير القابلة لإعادة المحاولة كـ `dead_letter`.
+  - ربط سياسة نافذة 24 ساعة والقوالب بـ `outbound_dispatcher.js` وإضافة `uploadMedia` إلى `whatsapp_cloud_api.js`.
+  - إضافة مولّد صورة التذكرة الخادمي (`backend/src/ticket_image.js`) مقتبسًا من تصميم `VoucherTicketGenerator.kt` مع تهريب XML والرفع عبر Meta Media API.
+  - إدراج `ADMIN_NOTIFICATION` ذريًا عند ضبط `ADMIN_WA_ID` مع Composer خاص في `card_delivery.js`.
+- **المرحلة C (`76a722e`)**:
+  - ترقية تطبيع العربية (`normalizeText`) لإزالة التشكيل وتوحيد الهمزات والأرقام الهندية، وإصلاح مطابقة `إنستا باي` وإضافة `OTHER`.
+  - ربط حالة `CONFIRM` في `processConversation` بالحجز والتأكيد الذريين بمفتاح Idempotency ثابت مشتق من الجلسة.
+  - ترقية لوحة العمليات بالفلاتر وجدول المحاولات ومؤشر `Dead-letter` وإعادة الجدولة اليدوية الموثّقة (`POST /api/admin/operations/messages/retry`).
+- **المرحلة E1–E3**:
+  - إضافة `.gitignore` وتحديث `backend/wrangler.toml.example` وإنشاء خط CI في `.github/workflows/backend-ci.yml`.
+  - إضافة أدوات النسخ الاحتياطي والاستعادة المشفّرة (`scripts/backup_restore.mjs`) واختبار الاستعادة الآلي (`scripts/restore_drill.py`).
+  - تحديث `README.md` وإضافة `docs/api/BACKEND_API_AR.md` و`docs/adr/0001-architecture-decisions.md` و`docs/runbooks/INCIDENTS_AND_ROLLBACK_AR.md`.

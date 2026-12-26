@@ -5,6 +5,7 @@ const VALID_PAYMENT_METHODS = new Set([
   'BANK_TRANSFER',
   'VODAFONE_CASH',
   'INSTAPAY',
+  'OTHER',
 ]);
 
 export function validateReservationInput(input) {
@@ -27,21 +28,31 @@ function newId(prefix) {
   return `${prefix}_${crypto.randomUUID()}`;
 }
 
-export async function reserveCard(input, env, timestamp = new Date().toISOString()) {
-  const validation = validateReservationInput(input);
-  if (!validation.ok) return { kind: 'invalid', error: validation.error };
+function isIdempotencyConstraintError(error) {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /unique constraint failed.*orders\.idempotency_key/i.test(message)
+    || /constraint.*idempotency_key/i.test(message);
+}
 
+async function resolveExistingByIdempotencyKey(input, env) {
   const existing = await env.DB.prepare(`
     SELECT id, customer_id, category_id, card_id, payment_method_claim, status, created_at
     FROM orders WHERE idempotency_key = ?
   `).bind(input.idempotencyKey).first();
-  if (existing) {
-    const sameRequest = existing.customer_id === input.customerId
-      && existing.category_id === input.categoryId
-      && existing.payment_method_claim === input.paymentMethodClaim;
-    if (!sameRequest) return { kind: 'idempotency_conflict', order: existing };
-    return { kind: 'existing', order: existing };
-  }
+  if (!existing) return null;
+  const sameRequest = existing.customer_id === input.customerId
+    && existing.category_id === input.categoryId
+    && existing.payment_method_claim === input.paymentMethodClaim;
+  if (!sameRequest) return { kind: 'idempotency_conflict', order: existing };
+  return { kind: 'existing', order: existing };
+}
+
+export async function reserveCard(input, env, timestamp = new Date().toISOString()) {
+  const validation = validateReservationInput(input);
+  if (!validation.ok) return { kind: 'invalid', error: validation.error };
+
+  const preExisting = await resolveExistingByIdempotencyKey(input, env);
+  if (preExisting) return preExisting;
 
   const orderId = newId('order');
   const updateCard = env.DB.prepare(`
@@ -76,7 +87,29 @@ export async function reserveCard(input, env, timestamp = new Date().toISOString
     orderId,
   );
 
-  const batchResults = await env.DB.batch([updateCard, createOrder]);
+  const auditReserve = env.DB.prepare(`
+    INSERT INTO audit_logs(actor_type, actor_id, action, entity_type, entity_id, details_json, created_at)
+    SELECT 'ADMIN', 'order-reservation', 'ORDER_RESERVED', 'ORDER', id,
+      json_object(
+        'cardId', card_id,
+        'categoryId', category_id,
+        'paymentMethodClaim', payment_method_claim,
+        'status', status
+      ), ?
+    FROM orders WHERE id = ? AND status = 'CREATED'
+  `).bind(timestamp, orderId);
+
+  let batchResults;
+  try {
+    batchResults = await env.DB.batch([updateCard, createOrder, auditReserve]);
+  } catch (error) {
+    if (isIdempotencyConstraintError(error)) {
+      const raced = await resolveExistingByIdempotencyKey(input, env);
+      if (raced) return raced;
+    }
+    throw error;
+  }
+
   const claimed = Number(batchResults?.[0]?.meta?.changes ?? 0);
   const created = Number(batchResults?.[1]?.meta?.changes ?? 0);
   if (claimed !== 1 || created !== 1) {
@@ -167,14 +200,29 @@ export async function confirmOrder(input, env, timestamp = new Date().toISOStrin
     WHERE o.id = ? AND o.status = 'ISSUED'
   `).bind(newId('outbound'), timestamp, timestamp, input.orderId);
 
-  const batchResults = await env.DB.batch([
+  const batchStatements = [
     issueCard,
     issueOrder,
     audit,
     completeSession,
     queueText,
     queueImage,
-  ]);
+  ];
+  const adminWaId = typeof env?.ADMIN_WA_ID === 'string' && env.ADMIN_WA_ID.trim() !== ''
+    ? env.ADMIN_WA_ID.trim()
+    : null;
+  if (adminWaId) {
+    batchStatements.push(env.DB.prepare(`
+      INSERT OR IGNORE INTO outbound_messages(
+        id, order_id, recipient_provider_user_id, kind, status, attempts, created_at, updated_at
+      )
+      SELECT ?, o.id, ?, 'ADMIN_NOTIFICATION', 'PENDING', 0, ?, ?
+      FROM orders o
+      WHERE o.id = ? AND o.status = 'ISSUED'
+    `).bind(newId('outbound'), adminWaId, timestamp, timestamp, input.orderId));
+  }
+
+  const batchResults = await env.DB.batch(batchStatements);
   const cardChanged = Number(batchResults?.[0]?.meta?.changes ?? 0);
   const orderChanged = Number(batchResults?.[1]?.meta?.changes ?? 0);
   if (cardChanged !== 1 || orderChanged !== 1) {

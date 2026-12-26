@@ -109,3 +109,83 @@ test('returns the claim result without sending when another worker owns the leas
   assert.deepEqual(result, { kind: 'not_claimed' });
   assert.equal(sent, false);
 });
+
+test('switches to approved template outside the 24-hour customer service window', async () => {
+  let templateCall = null;
+  let recorded = null;
+  const result = await dispatchOutboundMessage({
+    input: { outboundMessageId: 'message-tpl-1' },
+    env: { WHATSAPP_SEND_ENABLED: 'true' },
+    timestamp: '2026-12-26T12:00:00.000Z',
+    deliveryPolicy: {
+      lastCustomerActivityAt: '2026-12-25T10:00:00.000Z',
+      templateName: 'card_delivery_ready',
+      languageCode: 'ar',
+      bodyParameters: ['order-123'],
+    },
+    client: {
+      sendText: async () => { throw new Error('must not use free-form text'); },
+      sendImage: async () => { throw new Error('must not use free-form image'); },
+      sendTemplate: async (input) => {
+        templateCall = input;
+        return { providerMessageId: 'wamid.tpl-1' };
+      },
+    },
+    claim: async () => ({
+      kind: 'claimed',
+      message: {
+        id: 'message-tpl-1',
+        kind: 'CUSTOMER_TEXT',
+        recipient_provider_user_id: '201000000000',
+        lease_token: 'lease-tpl-1',
+      },
+    }),
+    recordResult: async (input) => {
+      recorded = input;
+      return { kind: 'recorded', status: 'SENT' };
+    },
+  });
+
+  assert.equal(result.kind, 'sent');
+  assert.equal(result.mode, 'template');
+  assert.deepEqual(templateCall, {
+    recipient: '201000000000',
+    templateName: 'card_delivery_ready',
+    languageCode: 'ar',
+    bodyParameters: ['order-123'],
+  });
+  assert.equal(recorded.providerMessageId, 'wamid.tpl-1');
+});
+
+test('propagates non-retryable flag on auth errors so worker dead-letters safely', async () => {
+  let recorded = null;
+  const result = await dispatchOutboundMessage({
+    input: { outboundMessageId: 'message-auth-1' },
+    env: { WHATSAPP_SEND_ENABLED: 'true' },
+    content: { body: 'hello' },
+    client: {
+      sendText: async () => {
+        throw Object.assign(new Error('Invalid OAuth access token'), { status: 401, providerCode: 190, retryable: false });
+      },
+      sendImage: async () => {},
+    },
+    claim: async () => ({
+      kind: 'claimed',
+      message: {
+        id: 'message-auth-1',
+        kind: 'CUSTOMER_TEXT',
+        recipient_provider_user_id: '201000000000',
+        lease_token: 'lease-auth-1',
+      },
+    }),
+    recordResult: async (input) => {
+      recorded = input;
+      return { kind: 'recorded', status: 'FAILED', deadLettered: true };
+    },
+  });
+
+  assert.equal(result.kind, 'failed');
+  assert.equal(result.retryable, false);
+  assert.equal(recorded.retryable, false);
+  assert.equal(recorded.errorCode, 'META_190');
+});
