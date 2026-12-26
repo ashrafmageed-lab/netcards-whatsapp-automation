@@ -45,6 +45,12 @@ test('production confirmOrder issues the reserved card and enqueues exactly one 
 
   const reserved = await reserveCard(reservation, env, '2026-04-01T00:00:00.000Z');
   assert.equal(reserved.kind, 'created');
+  sqlite.prepare(`
+    INSERT INTO conversation_sessions(
+      customer_id, state, selected_category_id, payment_method_claim, expires_at, updated_at, revision, last_event_id
+    ) VALUES ('customer-1', 'CONFIRM', 'daily', 'CASH', '2026-04-01T01:00:00.000Z',
+      '2026-04-01T00:00:00.000Z', 4, 'event-before-confirm')
+  `).run();
 
   const confirmed = await confirmOrder(
     { orderId: reserved.order.id },
@@ -54,6 +60,10 @@ test('production confirmOrder issues the reserved card and enqueues exactly one 
   assert.equal(confirmed.kind, 'confirmed');
   assert.equal(sqlite.prepare('SELECT status FROM orders WHERE id = ?').get(reserved.order.id).status, 'ISSUED');
   assert.equal(sqlite.prepare('SELECT status FROM cards WHERE id = ?').get(reserved.order.card_id).status, 'ISSUED');
+  const completedSession = sqlite.prepare(
+    'SELECT state, revision, last_event_id FROM conversation_sessions WHERE customer_id = ?',
+  ).get('customer-1');
+  assert.deepEqual(completedSession, { state: 'COMPLETED', revision: 5, last_event_id: null });
 
   const repeated = await confirmOrder(
     { orderId: reserved.order.id },

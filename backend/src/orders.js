@@ -142,7 +142,7 @@ export async function confirmOrder(input, env, timestamp = new Date().toISOStrin
 
   const completeSession = env.DB.prepare(`
     UPDATE conversation_sessions
-    SET state = 'COMPLETED', updated_at = ?
+    SET state = 'COMPLETED', updated_at = ?, revision = revision + 1, last_event_id = NULL
     WHERE customer_id = (
       SELECT customer_id FROM orders WHERE id = ? AND status = 'ISSUED'
     )
