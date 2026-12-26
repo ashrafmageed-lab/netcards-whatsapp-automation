@@ -9,6 +9,7 @@ MIGRATIONS = [
     ROOT / 'migrations/0002_conversation_sessions.sql',
     ROOT / 'migrations/0003_outbound_delivery_queue.sql',
     ROOT / 'migrations/0004_ambiguous_delivery_quarantine.sql',
+    ROOT / 'migrations/0005_outbound_retry_backoff.sql',
 ]
 
 
