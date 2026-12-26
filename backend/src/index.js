@@ -209,21 +209,38 @@ async function receiveWebhook(request, env) {
 
   if (Number(result?.meta?.changes ?? 0) === 0) {
     const existing = await env.DB.prepare(
-      'SELECT status FROM message_events WHERE provider_event_id = ?',
+      'SELECT payload_hash, status FROM message_events WHERE provider_event_id = ?',
     ).bind(event.providerEventId).first();
-    if (existing?.status === 'PROCESSED' || existing?.status === 'PROCESSING') {
+
+    if (!existing) {
+      return json({ error: 'event_state_unavailable' }, 503);
+    }
+
+    if (existing.payload_hash !== event.payloadHash) {
+      console.warn('webhook_event_id_payload_conflict', event.providerEventId);
+      return json({ error: 'event_id_payload_conflict' }, 409);
+    }
+
+    if (existing.status === 'PROCESSED' || existing.status === 'PROCESSING') {
       return json({ ok: true, duplicate: true, inProgress: existing.status === 'PROCESSING' });
     }
 
-    // Claim a failed or legacy RECEIVED event with compare-and-set semantics.
-    // Concurrent webhook deliveries cannot both enter the side-effecting path.
-    const retryClaim = await env.DB.prepare(`
-      UPDATE message_events
-      SET status = 'PROCESSING', last_seen_at = ?
-      WHERE provider_event_id = ? AND status IN ('FAILED', 'RECEIVED')
-    `).bind(timestamp, event.providerEventId).run();
-    if (Number(retryClaim?.meta?.changes ?? 0) !== 1) {
-      return json({ ok: true, duplicate: true, inProgress: true });
+    // A failed event may already have applied database side effects.
+    // Quarantine it instead of replaying the message automatically.
+    if (existing.status === 'FAILED') {
+      return json({ ok: true, duplicate: true, quarantined: true, status: 'FAILED' });
+    }
+
+    if (existing.status === 'RECEIVED') {
+      // Claim a legacy RECEIVED event with compare-and-set semantics.
+      const retryClaim = await env.DB.prepare(
+        "UPDATE message_events SET status = 'PROCESSING', last_seen_at = ? WHERE provider_event_id = ? AND payload_hash = ? AND status = 'RECEIVED'",
+      ).bind(timestamp, event.providerEventId, event.payloadHash).run();
+      if (Number(retryClaim?.meta?.changes ?? 0) !== 1) {
+        return json({ ok: true, duplicate: true, inProgress: true });
+      }
+    } else {
+      return json({ error: 'event_state_unavailable' }, 503);
     }
   }
 
