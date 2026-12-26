@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { reserveCard, validateConfirmationInput, validateReservationInput } from '../src/orders.js';
+import { confirmOrder, reserveCard, validateConfirmationInput, validateReservationInput } from '../src/orders.js';
 
 const valid = {
   customerId: 'customer-1',
@@ -100,4 +100,43 @@ test('reserveCard handles concurrent UNIQUE constraint race on idempotency_key',
   idempotencyReads = 0;
   const conflict = await reserveCard({ ...valid, categoryId: 'weekly' }, env, '2026-12-26T10:00:00.000Z');
   assert.equal(conflict.kind, 'idempotency_conflict');
+});
+
+test('confirmOrder enqueues ADMIN_NOTIFICATION atomically only when ADMIN_WA_ID is set', async () => {
+  async function runConfirm(adminWaId) {
+    let reads = 0;
+    let statements = [];
+    const env = {
+      ADMIN_WA_ID: adminWaId,
+      DB: {
+        prepare(sql) {
+          return {
+            sql,
+            bind() {
+              return {
+                sql,
+                first: async () => {
+                  reads += 1;
+                  return { id: 'order-1', status: reads === 1 ? 'CREATED' : 'ISSUED' };
+                },
+              };
+            },
+          };
+        },
+        async batch(batch) {
+          statements = batch;
+          return batch.map(() => ({ meta: { changes: 1 } }));
+        },
+      },
+    };
+    const res = await confirmOrder({ orderId: 'order-1' }, env, '2026-12-26T10:00:00.000Z');
+    assert.equal(res.kind, 'confirmed');
+    return statements;
+  }
+
+  const withoutAdmin = await runConfirm('');
+  assert.equal(withoutAdmin.length, 6);
+  const withAdmin = await runConfirm('201111111111');
+  assert.equal(withAdmin.length, 7);
+  assert.match(withAdmin[6].sql, /ADMIN_NOTIFICATION/);
 });

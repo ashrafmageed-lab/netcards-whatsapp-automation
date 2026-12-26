@@ -171,3 +171,55 @@ test('runs the Composer only after claiming and never passes ciphertext to the p
     },
   ]);
 });
+
+test('composes ADMIN_NOTIFICATION in memory with matching lease and without exposing ciphertext', async () => {
+  const { buildAdminNotificationText, composeAdminNotificationContent } = await import('../src/card_delivery.js');
+  const text = buildAdminNotificationText({
+    orderId: 'order-admin-1',
+    customerWaId: '201000000000',
+    categoryName: 'يومي',
+    username: 'u-admin',
+    password: 'p-admin-in-memory',
+    plan: '1GB',
+    paymentMethodClaim: 'CASH',
+    issuedAt: '2026-12-26T12:00:00.000Z',
+    customerDeliveryStatus: 'SENT',
+  });
+  assert.match(text, /رقم العملية: order-admin-1/);
+  assert.match(text, /حالة إرسال العميل: SENT/);
+
+  const adminMessage = {
+    id: 'msg-admin-1',
+    kind: 'ADMIN_NOTIFICATION',
+    recipient_provider_user_id: '201111111111',
+    lease_token: 'lease-admin-1',
+  };
+  let sqlSeen = '';
+  const ciphertext = 'admin-cipher-secret';
+  const composed = await composeAdminNotificationContent({
+    message: adminMessage,
+    env: fakeEnv({
+      outbound_message_id: adminMessage.id,
+      kind: 'ADMIN_NOTIFICATION',
+      message_status: 'PENDING',
+      lease_token: adminMessage.lease_token,
+      order_id: 'order-admin-1',
+      payment_method_claim: 'VODAFONE_CASH',
+      order_status: 'ISSUED',
+      card_status: 'ISSUED',
+      username: 'u-admin',
+      password_ciphertext: ciphertext,
+      plan: '1GB',
+      issued_at: '2026-12-26T12:00:00.000Z',
+      category_name: 'يومي',
+      customer_wa_id: '201000000000',
+      customer_delivery_status: 'DELIVERED',
+    }, (sql) => { sqlSeen = sql; }),
+    decryptCardPassword: async () => 'p-admin-in-memory',
+  });
+
+  assert.match(sqlSeen, /m\.lease_token\s*=\s*\?/);
+  assert.match(composed.body, /p-admin-in-memory/);
+  assert.match(composed.body, /DELIVERED/);
+  assert.equal(JSON.stringify(composed).includes(ciphertext), false);
+});

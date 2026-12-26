@@ -1,4 +1,5 @@
 import { claimOutboundMessage, recordOutboundResult } from './outbound.js';
+import { resolveWhatsAppDeliveryMode } from './whatsapp_delivery_policy.js';
 
 function requiredString(value, name) {
   if (typeof value !== 'string' || value.trim() === '') throw new Error(`${name}_required`);
@@ -34,16 +35,32 @@ function providerErrorCode(error) {
     return `META_${error.providerCode}`;
   }
   if (error?.status) return `HTTP_${error.status}`;
+  if (typeof error?.code === 'string' && error.code.trim() !== '') return error.code.trim();
   return 'PROVIDER_ERROR';
+}
+
+function isRetryableError(error) {
+  if (error && typeof error.retryable === 'boolean') return error.retryable;
+  const message = error instanceof Error ? error.message : '';
+  if (
+    message.startsWith('template_')
+    || message.startsWith('card_delivery_')
+    || message === 'card_password_decryption_failed'
+    || message === 'whatsapp_template_sender_required'
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export async function dispatchOutboundMessage({
   input,
   env,
-    client,
-    content,
-    composeContent,
-    timestamp,
+  client,
+  content,
+  composeContent,
+  deliveryPolicy,
+  timestamp,
   claim = claimOutboundMessage,
   recordResult = recordOutboundResult,
 }) {
@@ -59,28 +76,59 @@ export async function dispatchOutboundMessage({
 
   const message = claimed.message;
   try {
+    let deliveryMode = { mode: 'service' };
+    if (deliveryPolicy && deliveryPolicy.lastCustomerActivityAt) {
+      deliveryMode = resolveWhatsAppDeliveryMode({
+        lastCustomerActivityAt: deliveryPolicy.lastCustomerActivityAt,
+        now: timestamp ?? new Date().toISOString(),
+        templateName: deliveryPolicy.templateName,
+        languageCode: deliveryPolicy.languageCode,
+      });
+    }
+
     const resolvedContent = typeof composeContent === 'function'
-      ? await composeContent({ message, env })
+      ? await composeContent({ message, env, deliveryMode })
       : content;
-    const providerInput = buildProviderInput(message, resolvedContent);
-    const result = providerInput.kind === 'text'
-      ? await client.sendText(providerInput)
-      : await client.sendImage(providerInput);
+
+    let result;
+    if (deliveryMode.mode === 'template') {
+      if (typeof client.sendTemplate !== 'function') {
+        throw Object.assign(new Error('whatsapp_template_sender_required'), { retryable: false });
+      }
+      result = await client.sendTemplate({
+        recipient: requiredString(message.recipient_provider_user_id, 'recipient'),
+        templateName: deliveryMode.templateName,
+        languageCode: deliveryMode.languageCode,
+        bodyParameters: resolvedContent?.bodyParameters ?? deliveryPolicy?.bodyParameters ?? [],
+      });
+    } else {
+      const providerInput = buildProviderInput(message, resolvedContent);
+      result = providerInput.kind === 'text'
+        ? await client.sendText(providerInput)
+        : await client.sendImage(providerInput);
+    }
+
     const recorded = await recordResult({
       outboundMessageId: message.id,
       leaseToken: message.lease_token,
       status: 'SENT',
       providerMessageId: result.providerMessageId,
     }, env, timestamp);
-    return { kind: 'sent', providerMessageId: result.providerMessageId, recorded };
+    return { kind: 'sent', mode: deliveryMode.mode, providerMessageId: result.providerMessageId, recorded };
   } catch (error) {
-    const recorded = await recordResult({
+    const failedPayload = {
       outboundMessageId: message.id,
       leaseToken: message.lease_token,
       status: 'FAILED',
       errorCode: providerErrorCode(error),
       errorMessage: error?.message,
-    }, env, timestamp);
-    return { kind: 'failed', recorded };
+    };
+    if (error && typeof error.retryable === 'boolean') {
+      failedPayload.retryable = error.retryable;
+    } else if (!isRetryableError(error)) {
+      failedPayload.retryable = false;
+    }
+    const recorded = await recordResult(failedPayload, env, timestamp);
+    return { kind: 'failed', retryable: failedPayload.retryable !== false, recorded };
   }
 }

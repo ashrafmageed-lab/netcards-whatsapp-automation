@@ -161,6 +161,57 @@ export function createWhatsAppCloudApiClient(env, fetchImpl = globalThis.fetch) 
     };
   }
 
+  const mediaEndpoint = `https://graph.facebook.com/${encodeURIComponent(config.graphVersion)}/${encodeURIComponent(config.phoneNumberId)}/media`;
+
+  async function uploadMedia({ bytes, mimeType = 'image/png', filename = 'voucher.png' }) {
+    if (!(bytes instanceof Uint8Array) && !(bytes instanceof ArrayBuffer)) {
+      throw new Error('media_bytes_required');
+    }
+    const safeMimeType = requiredString(mimeType, 'media_mime_type');
+    const safeFilename = requiredString(filename, 'media_filename');
+    const formData = new FormData();
+    formData.append('messaging_product', 'whatsapp');
+    formData.append('type', safeMimeType);
+    formData.append('file', new Blob([bytes], { type: safeMimeType }), safeFilename);
+
+    let response;
+    try {
+      response = await fetchImpl(mediaEndpoint, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${config.accessToken}`,
+          accept: 'application/json',
+        },
+        body: formData,
+      });
+    } catch {
+      throw new WhatsAppCloudApiError('provider_network_error', {
+        retryable: true,
+      });
+    }
+
+    const { raw, body } = await parseProviderResponse(response);
+    if (!response.ok) {
+      const providerError = extractProviderError(body, raw || `HTTP ${response.status}`);
+      throw new WhatsAppCloudApiError(providerError.message, {
+        status: response.status,
+        providerCode: providerError.providerCode,
+        providerType: providerError.providerType,
+        providerFbTraceId: providerError.providerFbTraceId,
+        retryable: isRetryableStatus(response.status),
+      });
+    }
+
+    const mediaId = body?.id;
+    if (typeof mediaId !== 'string' || mediaId.trim() === '') {
+      throw new WhatsAppCloudApiError('provider_response_missing_media_id', {
+        status: 502,
+        retryable: false,
+      });
+    }
+    return { mediaId, response: body };
+  }
+
   return Object.freeze({
     async sendText(input) {
       return send(buildTextPayload(input));
@@ -171,6 +222,7 @@ export function createWhatsAppCloudApiClient(env, fetchImpl = globalThis.fetch) 
     async sendTemplate(input) {
       return send(buildTemplatePayload(input));
     },
+    uploadMedia,
   });
 }
 

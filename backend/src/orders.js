@@ -199,14 +199,29 @@ export async function confirmOrder(input, env, timestamp = new Date().toISOStrin
     WHERE o.id = ? AND o.status = 'ISSUED'
   `).bind(newId('outbound'), timestamp, timestamp, input.orderId);
 
-  const batchResults = await env.DB.batch([
+  const batchStatements = [
     issueCard,
     issueOrder,
     audit,
     completeSession,
     queueText,
     queueImage,
-  ]);
+  ];
+  const adminWaId = typeof env?.ADMIN_WA_ID === 'string' && env.ADMIN_WA_ID.trim() !== ''
+    ? env.ADMIN_WA_ID.trim()
+    : null;
+  if (adminWaId) {
+    batchStatements.push(env.DB.prepare(`
+      INSERT OR IGNORE INTO outbound_messages(
+        id, order_id, recipient_provider_user_id, kind, status, attempts, created_at, updated_at
+      )
+      SELECT ?, o.id, ?, 'ADMIN_NOTIFICATION', 'PENDING', 0, ?, ?
+      FROM orders o
+      WHERE o.id = ? AND o.status = 'ISSUED'
+    `).bind(newId('outbound'), adminWaId, timestamp, timestamp, input.orderId));
+  }
+
+  const batchResults = await env.DB.batch(batchStatements);
   const cardChanged = Number(batchResults?.[0]?.meta?.changes ?? 0);
   const orderChanged = Number(batchResults?.[1]?.meta?.changes ?? 0);
   if (cardChanged !== 1 || orderChanged !== 1) {

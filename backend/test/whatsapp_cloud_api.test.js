@@ -146,3 +146,24 @@ test('network failures are retryable and do not include request secrets', async 
       && !error.message.includes(env.WHATSAPP_ACCESS_TOKEN),
   );
 });
+
+test('uploads image bytes to the official Meta Media endpoint and returns mediaId', async () => {
+  let captured = null;
+  const client = createWhatsAppCloudApiClient(env, async (url, options) => {
+    captured = { url, options };
+    return new Response(JSON.stringify({ id: 'media-id-999' }), { status: 200 });
+  });
+
+  const result = await client.uploadMedia({
+    bytes: new Uint8Array([137, 80, 78, 71]),
+    mimeType: 'image/png',
+    filename: 'voucher-order-1.png',
+  });
+  assert.equal(result.mediaId, 'media-id-999');
+  assert.equal(captured.url, 'https://graph.facebook.com/v25.0/phone-number-id-test/media');
+  assert.equal(captured.options.method, 'POST');
+  assert.equal(captured.options.headers.authorization, `Bearer ${env.WHATSAPP_ACCESS_TOKEN}`);
+  assert.ok(captured.options.body instanceof FormData);
+  assert.equal(captured.options.body.get('messaging_product'), 'whatsapp');
+  assert.equal(captured.options.body.get('type'), 'image/png');
+});
