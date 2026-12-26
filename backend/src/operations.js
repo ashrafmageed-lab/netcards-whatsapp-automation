@@ -26,6 +26,7 @@ export async function getOperationsSummary(env, timestamp = new Date().toISOStri
         COALESCE(SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END), 0) AS pending_messages,
         COALESCE(SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END), 0) AS failed_messages,
         COALESCE(SUM(CASE WHEN delivery_uncertain = 1 THEN 1 ELSE 0 END), 0) AS uncertain_messages,
+        COALESCE(SUM(CASE WHEN dead_lettered_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS dead_letter_messages,
         COALESCE(SUM(CASE WHEN status IN ('SENT', 'DELIVERED', 'READ') THEN 1 ELSE 0 END), 0) AS completed_messages,
         COALESCE(SUM(CASE WHEN lease_token IS NOT NULL AND lease_expires_at > ? THEN 1 ELSE 0 END), 0) AS active_leases,
         COALESCE(SUM(CASE WHEN lease_token IS NOT NULL AND lease_expires_at <= ? THEN 1 ELSE 0 END), 0) AS expired_leases
@@ -52,7 +53,8 @@ export async function getOperationsSummary(env, timestamp = new Date().toISOStri
       ORDER BY a.created_at DESC LIMIT 20
     `).all(),
     env.DB.prepare(`
-      SELECT id, order_id, recipient_provider_user_id, kind, status, attempts, delivery_uncertain, retryable,
+      SELECT id, order_id, recipient_provider_user_id, kind, status, attempts, max_attempts,
+        delivery_uncertain, retryable, next_attempt_at, dead_lettered_at,
         provider_message_id, last_error, last_attempt_at, lease_expires_at, created_at, updated_at
       FROM outbound_messages ORDER BY updated_at DESC LIMIT 20
     `).all(),
@@ -73,6 +75,7 @@ export async function getOperationsSummary(env, timestamp = new Date().toISOStri
       ...message,
       leaseExpiresAt,
       hasActiveLease: Boolean(leaseExpiresAt && Date.parse(leaseExpiresAt) > Date.parse(timestamp)),
+      isDeadLetter: Boolean(message.dead_lettered_at),
     })),
   };
 }
@@ -81,18 +84,26 @@ export async function listOperationsMessages(env, filters = {}) {
   const limit = parseOperationsLimit(filters.limit);
   const status = parseOperationsFilter(filters.status, ALLOWED_STATUSES);
   const kind = parseOperationsFilter(filters.kind, ALLOWED_KINDS);
+  const deadLetterOnly = filters.deadLetter === 'true' || filters.deadLetter === true ? 1 : 0;
   const result = await env.DB.prepare(`
-    SELECT id, order_id, recipient_provider_user_id, kind, status, attempts, delivery_uncertain, retryable,
+    SELECT id, order_id, recipient_provider_user_id, kind, status, attempts, max_attempts,
+      delivery_uncertain, retryable, next_attempt_at, dead_lettered_at,
       provider_message_id, last_error, last_attempt_at, lease_expires_at, created_at, updated_at
     FROM outbound_messages
-    WHERE (? IS NULL OR status = ?) AND (? IS NULL OR kind = ?)
+    WHERE (? IS NULL OR status = ?)
+      AND (? IS NULL OR kind = ?)
+      AND (? = 0 OR dead_lettered_at IS NOT NULL)
     ORDER BY updated_at DESC LIMIT ?
-  `).bind(status, status, kind, kind, limit).all();
+  `).bind(status, status, kind, kind, deadLetterOnly, limit).all();
   return {
     limit,
     status,
     kind,
-    messages: result.results,
+    deadLetter: Boolean(deadLetterOnly),
+    messages: result.results.map((message) => ({
+      ...message,
+      isDeadLetter: Boolean(message.dead_lettered_at),
+    })),
   };
 }
 
