@@ -1,4 +1,4 @@
-import { normalizeWebhookEvent } from './whatsapp.js';
+import { normalizeWebhookEvent, normalizeWebhookEvents } from './whatsapp.js';
 import { applyDeliveryStatus } from './delivery_status.js';
 import { sha256Hex, timingSafeEqual, verifyMetaSignature } from './security.js';
 import {
@@ -176,25 +176,8 @@ async function verifyWebhook(request, env) {
   return new Response(challenge, { status: 200, headers: { 'content-type': 'text/plain' } });
 }
 
-async function receiveWebhook(request, env) {
-  const rawBody = await request.text();
-  const signature = request.headers.get('x-hub-signature-256');
-  const allowUnsignedDevelopment = env.ALLOW_UNSIGNED_WEBHOOKS === 'true';
-  if (!allowUnsignedDevelopment) {
-    const valid = await verifyMetaSignature(rawBody, signature, env.WHATSAPP_APP_SECRET);
-    if (!valid) return json({ error: 'invalid signature' }, 401);
-  }
-
-  let payload;
-  try {
-    payload = JSON.parse(rawBody);
-  } catch {
-    return json({ error: 'invalid json' }, 400);
-  }
-
-  const event = await normalizeWebhookEvent(payload);
-  const timestamp = now();
-  const result = await env.DB.prepare(`
+async function processSingleWebhookEvent(event, rawBody, env, timestamp) {
+  const inserted = await env.DB.prepare(`
     INSERT OR IGNORE INTO message_events
       (provider_event_id, payload_hash, event_type, payload_json, status, first_seen_at, last_seen_at)
     VALUES (?, ?, ?, ?, 'PROCESSING', ?, ?)
@@ -207,37 +190,40 @@ async function receiveWebhook(request, env) {
     timestamp,
   ).run();
 
-  if (Number(result?.meta?.changes ?? 0) === 0) {
+  if (Number(inserted?.meta?.changes ?? 0) === 0) {
     const existing = await env.DB.prepare(
       'SELECT payload_hash, status FROM message_events WHERE provider_event_id = ?',
     ).bind(event.providerEventId).first();
 
-    if (!existing) {
-      return json({ error: 'event_state_unavailable' }, 503);
-    }
-
+    if (!existing) return { error: 'event_state_unavailable', httpStatus: 503, providerEventId: event.providerEventId };
     if (existing.payload_hash !== event.payloadHash) {
       console.warn('webhook_event_id_payload_conflict', event.providerEventId);
-      return json({ error: 'event_id_payload_conflict' }, 409);
+      return { error: 'event_id_payload_conflict', httpStatus: 409, providerEventId: event.providerEventId };
     }
+
+    await env.DB.prepare(
+      'UPDATE message_events SET last_seen_at = ? WHERE provider_event_id = ?',
+    ).bind(timestamp, event.providerEventId).run();
 
     if (existing.status === 'PROCESSED' || existing.status === 'PROCESSING') {
-      return json({ ok: true, duplicate: true, inProgress: existing.status === 'PROCESSING' });
+      return {
+        ok: true,
+        duplicate: true,
+        inProgress: existing.status === 'PROCESSING',
+        providerEventId: event.providerEventId,
+      };
     }
-
-    // A failed event may already have applied database side effects.
-    // Quarantine it instead of replaying the message automatically.
-    if (existing.status === 'FAILED') {
-      return json({ ok: true, duplicate: true, quarantined: true, status: 'FAILED' });
+    if (existing.status === 'FAILED' || existing.status === 'RECEIVED') {
+      return {
+        ok: true,
+        duplicate: true,
+        quarantined: true,
+        status: existing.status,
+        httpStatus: existing.status === 'RECEIVED' ? 202 : 200,
+        providerEventId: event.providerEventId,
+      };
     }
-
-    if (existing.status === 'RECEIVED') {
-      // A legacy RECEIVED event may have partial side effects from a stopped worker.
-      // Quarantine it instead of replaying it without an idempotent side-effect ledger.
-      return json({ ok: true, duplicate: true, quarantined: true, status: 'RECEIVED' }, 202);
-    }
-
-    return json({ error: 'event_state_unavailable' }, 503);
+    return { error: 'event_state_unavailable', httpStatus: 503, providerEventId: event.providerEventId };
   }
 
   try {
@@ -261,17 +247,77 @@ async function receiveWebhook(request, env) {
     } else if (event.eventType.startsWith('message.')) {
       conversation = await processConversation(event, env, timestamp);
     }
-    await env.DB.prepare(
-      "UPDATE message_events SET status = 'PROCESSED', processed_at = ? WHERE provider_event_id = ?",
+
+    const completed = await env.DB.prepare(
+      "UPDATE message_events SET status = 'PROCESSED', processed_at = ? WHERE provider_event_id = ? AND status = 'PROCESSING'",
     ).bind(timestamp, event.providerEventId).run();
-    // Phase 2 stores customers/sessions and previews replies only. No card is claimed and no message is sent.
-    return json({ ok: true, recorded: true, conversation, delivery });
+    if (Number(completed?.meta?.changes ?? 0) !== 1) {
+      throw new Error('webhook_processing_claim_lost');
+    }
+    return { ok: true, recorded: true, providerEventId: event.providerEventId, conversation, delivery };
   } catch (error) {
     await env.DB.prepare(
-      "UPDATE message_events SET status = 'FAILED' WHERE provider_event_id = ?",
+      "UPDATE message_events SET status = 'FAILED' WHERE provider_event_id = ? AND status = 'PROCESSING'",
     ).bind(event.providerEventId).run();
     throw error;
   }
+}
+
+async function receiveWebhook(request, env) {
+  const rawBody = await request.text();
+  const signature = request.headers.get('x-hub-signature-256');
+  const allowUnsignedDevelopment = env.ALLOW_UNSIGNED_WEBHOOKS === 'true';
+  if (!allowUnsignedDevelopment) {
+    const valid = await verifyMetaSignature(rawBody, signature, env.WHATSAPP_APP_SECRET);
+    if (!valid) return json({ error: 'invalid signature' }, 401);
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(rawBody);
+  } catch {
+    return json({ error: 'invalid json' }, 400);
+  }
+
+  const events = await normalizeWebhookEvents(payload);
+  const timestamp = now();
+  const results = [];
+  for (const event of events) {
+    const outcome = await processSingleWebhookEvent(event, rawBody, env, timestamp);
+    if (outcome.httpStatus === 409 || outcome.httpStatus === 503) {
+      return json({ error: outcome.error, providerEventId: outcome.providerEventId }, outcome.httpStatus);
+    }
+    results.push(outcome);
+  }
+
+  if (results.length === 1) {
+    const single = results[0];
+    if (single.duplicate) {
+      return json({
+        ok: true,
+        duplicate: true,
+        inProgress: single.inProgress === true,
+        quarantined: single.quarantined === true,
+        status: single.status,
+      }, single.httpStatus ?? 200);
+    }
+    return json({
+      ok: true,
+      recorded: true,
+      conversation: single.conversation ?? null,
+      delivery: single.delivery ?? null,
+    });
+  }
+
+  return json({
+    ok: true,
+    batch: true,
+    total: results.length,
+    processed: results.filter((item) => item.recorded === true).length,
+    duplicates: results.filter((item) => item.duplicate === true).length,
+    quarantined: results.filter((item) => item.quarantined === true).length,
+    results,
+  }, results.some((item) => item.httpStatus === 202) ? 202 : 200);
 }
 
 async function listCategories(request, env) {
@@ -459,6 +505,7 @@ export {
   listCategories,
   listInventory,
   normalizeWebhookEvent,
+  normalizeWebhookEvents,
   processConversation,
   confirmOrder,
   confirmReservedOrder,
