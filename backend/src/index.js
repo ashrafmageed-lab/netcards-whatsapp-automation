@@ -6,8 +6,10 @@ import {
   SESSION_STATES,
   categoryMenu,
   confirmationMessage,
+  isConfirmCommand,
   isResetCommand,
   isStartCommand,
+  orderIssuedMessage,
   parseCategorySelection,
   parsePaymentMethod,
   paymentMenu,
@@ -18,6 +20,7 @@ import {
   getOperationsSummary,
   listOperationsAttempts,
   listOperationsMessages,
+  requeueDeadLetterMessage,
 } from './operations.js';
 import { operationsDashboardHtml } from './operations_dashboard.js';
 
@@ -178,6 +181,51 @@ async function processConversation(event, env, timestamp) {
     }
     await saveSession(env, customerId, SESSION_STATES.CONFIRM, category.id, paymentMethod, timestamp);
     return { state: SESSION_STATES.CONFIRM, replyPreview: confirmationMessage(category, paymentMethod) };
+  }
+
+  if (state === SESSION_STATES.CONFIRM) {
+    if (!isConfirmCommand(text)) {
+      return {
+        state,
+        replyPreview: 'أرسل «تأكيد» لإصدار الكارت أو «إلغاء» للرجوع إلى البداية.',
+      };
+    }
+    const idempotencyKey = `wa:${customerId}:${session.selected_category_id}:${session.payment_method_claim}:${session.expires_at ?? 'session'}`;
+    const reservation = await reserveCard({
+      customerId,
+      categoryId: session.selected_category_id,
+      paymentMethodClaim: session.payment_method_claim,
+      idempotencyKey,
+    }, env, timestamp);
+    if (reservation.kind === 'out_of_stock') {
+      await saveSession(env, customerId, SESSION_STATES.START, null, null, timestamp);
+      return {
+        state: SESSION_STATES.START,
+        replyPreview: 'عذرًا، نفدت الكروت المتاحة من هذه الفئة. أرسل «ابدأ» لاختيار فئة أخرى.',
+      };
+    }
+    if (reservation.kind !== 'created' && reservation.kind !== 'existing') {
+      await saveSession(env, customerId, SESSION_STATES.START, null, null, timestamp);
+      return {
+        state: SESSION_STATES.START,
+        replyPreview: 'تعذر إتمام الطلب. أرسل «ابدأ» للمحاولة من جديد.',
+      };
+    }
+    const confirmed = await confirmOrder({ orderId: reservation.order.id }, env, timestamp);
+    if (confirmed.kind !== 'confirmed' && confirmed.kind !== 'already_issued') {
+      await saveSession(env, customerId, SESSION_STATES.START, null, null, timestamp);
+      return {
+        state: SESSION_STATES.START,
+        replyPreview: 'تعذر تأكيد إصدار الكارت. يرجى مراجعة الإدارة.',
+      };
+    }
+    const duplicate = confirmed.kind === 'already_issued';
+    return {
+      state: SESSION_STATES.COMPLETED,
+      orderId: reservation.order.id,
+      duplicate,
+      replyPreview: orderIssuedMessage(reservation.order.id, duplicate),
+    };
   }
 
   await saveSession(env, customerId, SESSION_STATES.START, null, null, timestamp);
@@ -421,7 +469,24 @@ async function operationsMessages(request, env) {
     limit: params.get('limit'),
     status: params.get('status'),
     kind: params.get('kind'),
+    deadLetter: params.get('deadLetter'),
   }));
+}
+
+async function operationsRetryMessage(request, env) {
+  if (!requireAdmin(request, env)) return unauthorized();
+  let input;
+  try {
+    input = await request.json();
+  } catch {
+    return json({ error: 'invalid json' }, 400);
+  }
+  const result = await requeueDeadLetterMessage(input, env, now());
+  if (result.kind === 'invalid') return json({ error: result.error }, 400);
+  if (result.kind === 'not_retryable') {
+    return json({ error: 'message is not dead-lettered or cannot be retried' }, 409);
+  }
+  return json({ ok: true, outboundMessageId: result.outboundMessageId, extraAttempts: result.extraAttempts });
 }
 
 async function operationsAttempts(request, env) {
@@ -476,6 +541,9 @@ export default {
       if (request.method === 'GET' && url.pathname === '/api/admin/operations/messages') {
         return await operationsMessages(request, env);
       }
+      if (request.method === 'POST' && url.pathname === '/api/admin/operations/messages/retry') {
+        return await operationsRetryMessage(request, env);
+      }
       if (request.method === 'GET' && url.pathname === '/api/admin/operations/attempts') {
         return await operationsAttempts(request, env);
       }
@@ -505,6 +573,7 @@ export {
   recordOutboundResult,
   operationsSummary,
   operationsMessages,
+  operationsRetryMessage,
   operationsAttempts,
   reserveOrder,
   reserveCard,

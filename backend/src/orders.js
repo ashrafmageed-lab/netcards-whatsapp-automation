@@ -5,6 +5,7 @@ const VALID_PAYMENT_METHODS = new Set([
   'BANK_TRANSFER',
   'VODAFONE_CASH',
   'INSTAPAY',
+  'OTHER',
 ]);
 
 export function validateReservationInput(input) {

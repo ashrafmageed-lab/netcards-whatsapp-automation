@@ -155,6 +155,16 @@ test('admin endpoints require a bearer secret and unknown routes return 404', as
     assert.equal(response.status, 401, path);
   }
 
+  const unauthorizedRetry = await worker.fetch(
+    new Request('https://example.test/api/admin/operations/messages/retry', {
+      method: 'POST',
+      body: JSON.stringify({ outboundMessageId: 'message-1' }),
+      headers: { 'content-type': 'application/json' },
+    }),
+    env,
+  );
+  assert.equal(unauthorizedRetry.status, 401);
+
   const dashboard = await worker.fetch(new Request('https://example.test/admin/operations'), env);
   assert.equal(dashboard.status, 200);
   assert.match(await dashboard.text(), /NetCards Operations Dashboard/);
