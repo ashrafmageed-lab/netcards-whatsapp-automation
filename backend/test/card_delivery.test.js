@@ -39,14 +39,16 @@ test('composes card content only for an issued order and issued card', async () 
       outbound_message_id: message.id,
       kind: 'CUSTOMER_TEXT',
       message_status: 'PENDING',
+      card_id: 'card-1',
       order_status: 'ISSUED',
       card_status: 'ISSUED',
       username: 'user-1',
       password_ciphertext: ciphertext,
       plan: 'daily',
     }),
-    decryptCardPassword: async (value) => {
+    decryptCardPassword: async (value, _env, options) => {
       assert.equal(value, ciphertext);
+      assert.equal(options.cardId, 'card-1');
       return 'plain-password-only-in-memory';
     },
   });
@@ -160,4 +162,26 @@ test('does not report SENT when the provider accepted but the lease-bound result
   assert.deepEqual(result.recorded, { kind: 'lease_lost' });
   assert.equal(providerCalls, 1);
   assert.equal(recordCalls, 1);
+});
+
+
+test('requires a stable card ID before invoking the decryptor', async () => {
+  let decryptCalled = false;
+  await assert.rejects(
+    composeCardDeliveryContent({
+      message,
+      env: fakeEnv({
+        outbound_message_id: message.id,
+        kind: 'CUSTOMER_TEXT',
+        message_status: 'PENDING',
+        order_status: 'ISSUED',
+        card_status: 'ISSUED',
+        username: 'user-1',
+        password_ciphertext: 'ciphertext',
+      }),
+      decryptCardPassword: async () => { decryptCalled = true; return 'password'; },
+    }),
+    /card_id_required/,
+  );
+  assert.equal(decryptCalled, false);
 });
