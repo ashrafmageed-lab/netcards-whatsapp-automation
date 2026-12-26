@@ -153,12 +153,21 @@ export async function recordOutboundResult(input, env, timestamp = new Date().to
   const errorMessage = input.status !== 'SENT' ? String(input.errorMessage ?? '').slice(0, 1000) : null;
   const providerMessageId = input.status === 'SENT' ? input.providerMessageId : null;
 
+  // D1 batch runs these statements atomically. Guard the message transition with
+  // the matching CLAIMED attempt so a missing/mismatched attempt cannot leave a
+  // message updated on its own. The second statement is guarded by the exact
+  // message transition above, preventing an orphan attempt update.
   const messageUpdate = env.DB.prepare(`
     UPDATE outbound_messages
     SET status = ?, delivery_uncertain = ?, retryable = ?,
         provider_message_id = COALESCE(?, provider_message_id),
         last_error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?
     WHERE id = ? AND status = 'PENDING' AND lease_token = ?
+      AND EXISTS (
+        SELECT 1 FROM outbound_attempts
+        WHERE outbound_message_id = outbound_messages.id
+          AND lease_token = ? AND status = 'CLAIMED'
+      )
   `).bind(
     storedStatus,
     deliveryUncertain,
@@ -168,12 +177,18 @@ export async function recordOutboundResult(input, env, timestamp = new Date().to
     timestamp,
     input.outboundMessageId,
     input.leaseToken,
+    input.leaseToken,
   );
   const attemptUpdate = env.DB.prepare(`
     UPDATE outbound_attempts
     SET status = ?, delivery_uncertain = ?, retryable = ?, provider_message_id = ?,
         error_code = ?, error_message = ?, completed_at = ?
     WHERE outbound_message_id = ? AND lease_token = ? AND status = 'CLAIMED'
+      AND EXISTS (
+        SELECT 1 FROM outbound_messages
+        WHERE id = outbound_attempts.outbound_message_id
+          AND status = ? AND lease_token IS NULL AND updated_at = ?
+      )
   `).bind(
     storedStatus,
     deliveryUncertain,
@@ -184,6 +199,8 @@ export async function recordOutboundResult(input, env, timestamp = new Date().to
     timestamp,
     input.outboundMessageId,
     input.leaseToken,
+    storedStatus,
+    timestamp,
   );
   const results = await env.DB.batch([messageUpdate, attemptUpdate]);
   if (Number(results?.[0]?.meta?.changes ?? 0) !== 1 || Number(results?.[1]?.meta?.changes ?? 0) !== 1) {

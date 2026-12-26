@@ -132,3 +132,84 @@ test('production claim quarantines an expired in-flight lease instead of reclaim
   });
   sqlite.close();
 });
+
+
+test('production result recording leaves the message unchanged when its matching claimed attempt is missing', async () => {
+  const { env, sqlite } = createD1Harness();
+  const timestamp = '2026-04-01T00:00:00.000Z';
+  await enqueueOutboundMessages('order-1', env, timestamp);
+  const message = sqlite.prepare(
+    "SELECT id FROM outbound_messages WHERE order_id = 'order-1' AND kind = 'CUSTOMER_TEXT'",
+  ).get();
+
+  const claimed = await claimOutboundMessage({ outboundMessageId: message.id }, env, timestamp);
+  assert.equal(claimed.kind, 'claimed');
+  const leaseToken = claimed.message.lease_token;
+  sqlite.prepare(
+    'DELETE FROM outbound_attempts WHERE outbound_message_id = ? AND lease_token = ?',
+  ).run(message.id, leaseToken);
+
+  const result = await recordOutboundResult({
+    outboundMessageId: message.id,
+    leaseToken,
+    status: 'SENT',
+    providerMessageId: 'wamid-atomicity-test',
+  }, env, '2026-04-01T00:01:00.000Z');
+
+  assert.deepEqual(result, { kind: 'lease_lost' });
+  const messageState = sqlite.prepare(
+    'SELECT status, lease_token, lease_expires_at, provider_message_id, updated_at FROM outbound_messages WHERE id = ?',
+  ).get(message.id);
+  assert.deepEqual({ ...messageState }, {
+    status: 'PENDING',
+    lease_token: leaseToken,
+    lease_expires_at: '2026-04-01T00:05:00.000Z',
+    provider_message_id: null,
+    updated_at: timestamp,
+  });
+  sqlite.close();
+});
+
+test('production result recording leaves both records unchanged when the attempt lease is mismatched', async () => {
+  const { env, sqlite } = createD1Harness();
+  const timestamp = '2026-04-01T00:00:00.000Z';
+  await enqueueOutboundMessages('order-1', env, timestamp);
+  const message = sqlite.prepare(
+    "SELECT id FROM outbound_messages WHERE order_id = 'order-1' AND kind = 'CUSTOMER_TEXT'",
+  ).get();
+
+  const claimed = await claimOutboundMessage({ outboundMessageId: message.id }, env, timestamp);
+  assert.equal(claimed.kind, 'claimed');
+  const leaseToken = claimed.message.lease_token;
+  sqlite.prepare(
+    "UPDATE outbound_attempts SET lease_token = 'different-lease' WHERE outbound_message_id = ? AND lease_token = ?",
+  ).run(message.id, leaseToken);
+
+  const result = await recordOutboundResult({
+    outboundMessageId: message.id,
+    leaseToken,
+    status: 'FAILED',
+    retryable: true,
+    errorCode: 'HTTP_429',
+  }, env, '2026-04-01T00:01:00.000Z');
+
+  assert.deepEqual(result, { kind: 'lease_lost' });
+  const messageState = sqlite.prepare(
+    'SELECT status, lease_token, provider_message_id, updated_at FROM outbound_messages WHERE id = ?',
+  ).get(message.id);
+  assert.deepEqual({ ...messageState }, {
+    status: 'PENDING',
+    lease_token: leaseToken,
+    provider_message_id: null,
+    updated_at: timestamp,
+  });
+  const attemptState = sqlite.prepare(
+    'SELECT status, lease_token, completed_at FROM outbound_attempts WHERE outbound_message_id = ?',
+  ).get(message.id);
+  assert.deepEqual({ ...attemptState }, {
+    status: 'CLAIMED',
+    lease_token: 'different-lease',
+    completed_at: null,
+  });
+  sqlite.close();
+});
