@@ -7,6 +7,7 @@ const migrationPaths = [
   '../../migrations/0002_conversation_sessions.sql',
   '../../migrations/0003_outbound_delivery_queue.sql',
   '../../migrations/0004_ambiguous_delivery_quarantine.sql',
+  '../../migrations/0005_outbound_retry_backoff.sql',
 ];
 
 export function createD1Harness({ includeIssuedOrder = true, includeCustomer = true } = {}) {
