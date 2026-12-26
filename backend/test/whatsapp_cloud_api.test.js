@@ -112,6 +112,7 @@ test('classifies provider rate limits as retryable without exposing the access t
       assert.equal(error.providerType, 'OAuthException');
       assert.equal(error.providerFbTraceId, 'trace-123');
       assert.equal(error.retryable, true);
+      assert.equal(error.outcomeUnknown, false);
       assert.equal(error.message, 'Rate limit reached');
       assert.equal(error.message.includes(env.WHATSAPP_ACCESS_TOKEN), false);
       return true;
@@ -129,7 +130,8 @@ test('classifies authentication errors as non-retryable', async () => {
     (error) => error instanceof WhatsAppCloudApiError
       && error.status === 401
       && error.providerCode === 190
-      && error.retryable === false,
+      && error.retryable === false
+      && error.outcomeUnknown === false,
   );
 });
 
@@ -143,6 +145,36 @@ test('network failures are retryable and do not include request secrets', async 
     (error) => error instanceof WhatsAppCloudApiError
       && error.message === 'provider_network_error'
       && error.retryable === true
+      && error.outcomeUnknown === true
       && !error.message.includes(env.WHATSAPP_ACCESS_TOKEN),
+  );
+});
+
+
+test('successful HTTP response without a provider message id is ambiguous', async () => {
+  const client = createWhatsAppCloudApiClient(env, async () => new Response(
+    JSON.stringify({ messaging_product: 'whatsapp' }),
+    { status: 200 },
+  ));
+
+  await assert.rejects(
+    client.sendText({ recipient: '201000000000', body: 'اختبار' }),
+    (error) => error instanceof WhatsAppCloudApiError
+      && error.outcomeUnknown === true
+      && error.message === 'provider_response_missing_message_id',
+  );
+});
+
+test('provider server errors are classified as ambiguous', async () => {
+  const client = createWhatsAppCloudApiClient(env, async () => new Response(
+    JSON.stringify({ error: { message: 'Temporary provider error' } }),
+    { status: 503 },
+  ));
+
+  await assert.rejects(
+    client.sendText({ recipient: '201000000000', body: 'اختبار' }),
+    (error) => error instanceof WhatsAppCloudApiError
+      && error.retryable === true
+      && error.outcomeUnknown === true,
   );
 });

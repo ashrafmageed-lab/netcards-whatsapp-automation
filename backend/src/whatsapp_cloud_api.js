@@ -46,6 +46,7 @@ export class WhatsAppCloudApiError extends Error {
     this.providerType = details.providerType ?? null;
     this.providerFbTraceId = details.providerFbTraceId ?? null;
     this.retryable = details.retryable ?? false;
+    this.outcomeUnknown = details.outcomeUnknown === true;
   }
 }
 
@@ -76,6 +77,7 @@ function extractProviderMessageId(body) {
     throw new WhatsAppCloudApiError('provider_response_missing_message_id', {
       status: 502,
       retryable: false,
+      outcomeUnknown: true,
     });
   }
   return messageId;
@@ -140,10 +142,21 @@ export function createWhatsAppCloudApiClient(env, fetchImpl = globalThis.fetch) 
     } catch {
       throw new WhatsAppCloudApiError('provider_network_error', {
         retryable: true,
+        outcomeUnknown: true,
       });
     }
 
-    const { raw, body } = await parseProviderResponse(response);
+    let parsed;
+    try {
+      parsed = await parseProviderResponse(response);
+    } catch {
+      throw new WhatsAppCloudApiError('provider_response_unreadable', {
+        status: response.status,
+        retryable: true,
+        outcomeUnknown: true,
+      });
+    }
+    const { raw, body } = parsed;
     if (!response.ok) {
       const providerError = extractProviderError(body, raw || `HTTP ${response.status}`);
       throw new WhatsAppCloudApiError(providerError.message, {
@@ -152,6 +165,7 @@ export function createWhatsAppCloudApiClient(env, fetchImpl = globalThis.fetch) 
         providerType: providerError.providerType,
         providerFbTraceId: providerError.providerFbTraceId,
         retryable: isRetryableStatus(response.status),
+        outcomeUnknown: response.status === 408 || response.status >= 500,
       });
     }
 

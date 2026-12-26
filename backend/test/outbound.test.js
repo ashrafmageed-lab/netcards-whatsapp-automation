@@ -14,6 +14,9 @@ test('outbound result requires the lease token and an allowed status', () => {
   assert.equal(validateOutboundResultInput({ outboundMessageId: 'm', leaseToken: 'l', status: 'FAILED' }).ok, true);
   assert.equal(validateOutboundResultInput({ outboundMessageId: 'm', leaseToken: 'l', status: 'SENT' }).error, 'provider_message_id_required');
   assert.equal(validateOutboundResultInput({ outboundMessageId: 'm', leaseToken: 'l', status: 'SENT', providerMessageId: 'wamid-1' }).ok, true);
+  assert.equal(validateOutboundResultInput({ outboundMessageId: 'm', leaseToken: 'l', status: 'UNKNOWN' }).ok, true);
+  assert.equal(validateOutboundResultInput({ outboundMessageId: 'm', leaseToken: 'l', status: 'FAILED', retryable: true }).ok, true);
+  assert.equal(validateOutboundResultInput({ outboundMessageId: 'm', leaseToken: 'l', status: 'FAILED', retryable: 'yes' }).error, 'invalid_retryable_flag');
   assert.equal(validateOutboundResultInput({ outboundMessageId: 'm', leaseToken: 'l', status: 'DELIVERED' }).error, 'invalid_result_status');
 });
 
