@@ -50,7 +50,8 @@ function enableUnsignedTestMode(env) {
 }
 
 function payloadHash(payload) {
-  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  const message = payload?.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
+  return createHash('sha256').update(JSON.stringify(message)).digest('hex');
 }
 
 async function readJson(response) {
@@ -208,5 +209,100 @@ test('worker.fetch accepts a valid Meta signature and processes the event', asyn
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM message_events').get().count, 1);
   assert.equal(sqlite.prepare("SELECT status FROM message_events WHERE provider_event_id = 'message:wamid.webhook-idempotency-1'").get().status, 'PROCESSED');
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_RECEIVED'").get().count, 1);
+  sqlite.close();
+});
+
+
+test('worker.fetch processes every message in a batched Meta webhook independently', async () => {
+  const { env, sqlite } = createWebhookHarness();
+  enableUnsignedTestMode(env);
+  const payload = {
+    object: 'whatsapp_business_account',
+    entry: [{
+      id: 'entry-batch',
+      changes: [{
+        field: 'messages',
+        value: {
+          contacts: [
+            { wa_id: '201000000001', profile: { name: 'First User' } },
+            { wa_id: '201000000002', profile: { name: 'Second User' } },
+          ],
+          messages: [
+            { id: 'wamid.batch-1', from: '201000000001', type: 'text', text: { body: 'ابدأ' } },
+            { id: 'wamid.batch-2', from: '201000000002', type: 'text', text: { body: 'ابدأ' } },
+          ],
+        },
+      }],
+    }],
+  };
+
+  const response = await worker.fetch(webhookRequest(payload), env);
+  const body = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(body.batch, true);
+  assert.equal(body.total, 2);
+  assert.equal(body.processed, 2);
+  assert.equal(body.duplicates, 0);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM message_events').get().count, 2);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM customers').get().count, 2);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM conversation_sessions').get().count, 2);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_RECEIVED'").get().count, 2);
+  sqlite.close();
+});
+
+test('same message remains an idempotent duplicate when redelivered in a different batch composition', async () => {
+  const { env, sqlite } = createWebhookHarness();
+  enableUnsignedTestMode(env);
+  const firstMessage = incomingMessage.entry[0].changes[0].value.messages[0];
+  const firstPayload = {
+    object: 'whatsapp_business_account',
+    entry: [{
+      id: 'entry-single',
+      changes: [{
+        field: 'messages',
+        value: {
+          contacts: [{ wa_id: firstMessage.from, profile: { name: 'Test User' } }],
+          messages: [firstMessage],
+        },
+      }],
+    }],
+  };
+  const secondMessage = {
+    id: 'wamid.batch-extra',
+    from: '201000000099',
+    type: 'text',
+    text: { body: 'ابدأ' },
+  };
+  const expandedPayload = {
+    object: 'whatsapp_business_account',
+    entry: [{
+      id: 'entry-expanded',
+      changes: [{
+        field: 'messages',
+        value: {
+          contacts: [
+            { wa_id: firstMessage.from, profile: { name: 'Test User' } },
+            { wa_id: secondMessage.from, profile: { name: 'Other User' } },
+          ],
+          messages: [firstMessage, secondMessage],
+        },
+      }],
+    }],
+  };
+
+  const first = await worker.fetch(webhookRequest(firstPayload), env);
+  const expanded = await worker.fetch(webhookRequest(expandedPayload), env);
+  const firstBody = await first.json();
+  const expandedBody = await expanded.json();
+
+  assert.equal(first.status, 200);
+  assert.equal(firstBody.recorded, true);
+  assert.equal(expanded.status, 200);
+  assert.equal(expandedBody.batch, true);
+  assert.equal(expandedBody.total, 2);
+  assert.equal(expandedBody.processed, 1);
+  assert.equal(expandedBody.duplicates, 1);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM message_events').get().count, 2);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_RECEIVED'").get().count, 2);
   sqlite.close();
 });
