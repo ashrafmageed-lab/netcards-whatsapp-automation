@@ -17,6 +17,17 @@ test('builds provider input without storing card credentials', () => {
   });
 
   assert.deepEqual(buildProviderInput({
+    kind: 'CUSTOMER_TEXT',
+    recipient_provider_user_id: '201000000000',
+    body: 'رد المحادثة المحفوظ',
+  }), {
+    kind: 'text',
+    recipient: '201000000000',
+    body: 'رد المحادثة المحفوظ',
+    previewUrl: false,
+  });
+
+  assert.deepEqual(buildProviderInput({
     kind: 'CUSTOMER_IMAGE',
     recipient_provider_user_id: '201000000000',
   }, { id: 'media-123', caption: 'الكارت' }), {

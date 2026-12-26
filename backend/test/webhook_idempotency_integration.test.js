@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
 import worker from '../src/index.js';
 import { createD1Harness } from './helpers/d1_sqlite_harness.js';
+import { commitConversationEvent } from '../src/conversation_transaction.js';
 
 const incomingMessage = {
   object: 'whatsapp_business_account',
@@ -359,5 +360,37 @@ test('legacy PROCESSING event without a fencing lease is not reclaimed blindly',
   assert.equal(body.duplicate, true);
   assert.equal(body.inProgress, true);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM customers').get().count, 0);
+  sqlite.close();
+});
+
+
+test('stale Webhook worker token cannot commit any conversation side effects', async () => {
+  const { env, sqlite } = createWebhookHarness();
+  sqlite.prepare(`
+    INSERT INTO message_events(
+      provider_event_id, payload_hash, event_type, payload_json, status,
+      first_seen_at, last_seen_at, processing_token, processing_lease_expires_at,
+      processing_attempts, conversation_required
+    ) VALUES (?, ?, 'message.text', '{}', 'PROCESSING', ?, ?, 'current-token',
+      '2026-12-26T20:00:00.000Z', 1, 1)
+  `).run(
+    'message:stale-worker', 'hash-stale-worker',
+    '2026-12-26T18:00:00.000Z', '2026-12-26T18:00:00.000Z',
+  );
+
+  const result = await commitConversationEvent({
+    providerEventId: 'message:stale-worker',
+    providerUserId: '201000000077',
+    waId: '201000000077',
+    displayName: 'Stale Worker',
+    eventType: 'message.text',
+    messageText: 'ابدأ',
+  }, env, '2026-12-26T18:01:00.000Z', 'stale-token');
+
+  assert.deepEqual(result, { kind: 'lease_lost' });
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM customers').get().count, 0);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM conversation_sessions').get().count, 0);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM outbound_messages').get().count, 0);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM audit_logs').get().count, 0);
   sqlite.close();
 });
