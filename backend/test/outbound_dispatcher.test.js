@@ -88,7 +88,12 @@ test('records FAILED when the provider client throws', async () => {
     content: { id: 'media-2' },
     client: {
       sendText: async () => {},
-      sendImage: async () => { throw Object.assign(new Error('Rate limit reached'), { status: 429, providerCode: 4 }); },
+      sendImage: async () => { throw Object.assign(new Error('Rate limit reached'), {
+          status: 429,
+          providerCode: 4,
+          retryable: true,
+          outcomeUnknown: false,
+        }); },
     },
     claim: async () => ({ kind: 'claimed', message: {
       id: 'message-2',
