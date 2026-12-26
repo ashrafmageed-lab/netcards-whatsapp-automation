@@ -43,9 +43,10 @@ export async function composeCardDeliveryContent({ message, env, decryptCardPass
     throw new Error('password_ciphertext_required');
   }
 
+  const cardId = requiredString(card.card_id, 'card_id');
   let password;
   try {
-    password = await decryptCardPassword(card.password_ciphertext, env, { cardId: card.card_id });
+    password = await decryptCardPassword(card.password_ciphertext, env, { cardId });
   } catch {
     throw new Error('card_password_decryption_failed');
   }
@@ -129,9 +130,10 @@ export async function composeAdminNotificationContent({ message, env, decryptCar
   }
   requiredString(record.password_ciphertext, 'password_ciphertext');
 
+  const cardId = requiredString(record.card_id, 'card_id');
   let password;
   try {
-    password = await decryptCardPassword(record.password_ciphertext, env, { cardId: record.card_id });
+    password = await decryptCardPassword(record.password_ciphertext, env, { cardId });
   } catch {
     throw new Error('card_password_decryption_failed');
   }
