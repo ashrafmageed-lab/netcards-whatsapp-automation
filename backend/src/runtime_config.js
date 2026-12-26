@@ -16,7 +16,7 @@ function optionalValue(env, key) {
 }
 
 function resolveEnvironment(env) {
-  const value = env.APP_ENV ?? 'development';
+  const value = env.APP_ENV ?? 'production';
   if (!ENVIRONMENTS.has(value)) throw new Error('invalid_app_env');
   return value;
 }
