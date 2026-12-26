@@ -1,0 +1,52 @@
+# NetCards++ Backend CI
+# Safety: all workflows are disabled by default.
+# To run tests, manually trigger a CircleCI pipeline with
+# run_backend_tests=true. Do not add push/PR triggers or deployment steps here.
+
+version: 2.1
+
+parameters:
+  run_backend_tests:
+    type: boolean
+    default: false
+
+jobs:
+  backend-tests:
+    docker:
+      - image: cimg/python:3.12-node
+    resource_class: small
+    working_directory: ~/project
+    steps:
+      - checkout
+      - run:
+          name: Verify isolated test toolchain
+          command: |
+            set -euo pipefail
+            node --version
+            python --version
+            node --input-type=module -e "import { DatabaseSync } from 'node:sqlite'; const db = new DatabaseSync(':memory:'); db.close();"
+            python -c "import sqlite3; db = sqlite3.connect(':memory:'); db.close()"
+      - run:
+          name: Backend static checks
+          command: cd backend && npm run check
+      - run:
+          name: Backend Node.js tests
+          command: cd backend && npm test
+      - run:
+          name: Backend Python concurrency tests
+          command: cd backend && npm run test:concurrency
+      - run:
+          name: Backend outbound queue tests
+          command: cd backend && npm run test:queue
+      - run:
+          name: Backend retry failure tests
+          command: cd backend && npm run test:retry
+      - run:
+          name: Backend operations tests
+          command: cd backend && npm run test:operations
+
+workflows:
+  manual-backend-tests:
+    when: pipeline.parameters.run_backend_tests
+    jobs:
+      - backend-tests

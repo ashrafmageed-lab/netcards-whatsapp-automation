@@ -58,29 +58,44 @@ export async function dispatchOutboundMessage({
   if (claimed.kind !== 'claimed') return claimed;
 
   const message = claimed.message;
+  let providerResult;
   try {
     const resolvedContent = typeof composeContent === 'function'
       ? await composeContent({ message, env })
       : content;
     const providerInput = buildProviderInput(message, resolvedContent);
-    const result = providerInput.kind === 'text'
+    providerResult = providerInput.kind === 'text'
       ? await client.sendText(providerInput)
       : await client.sendImage(providerInput);
+  } catch (error) {
+    const outcomeUnknown = error?.outcomeUnknown === true;
+    const recorded = await recordResult({
+      outboundMessageId: message.id,
+      leaseToken: message.lease_token,
+      status: outcomeUnknown ? 'UNKNOWN' : 'FAILED',
+      retryable: error?.retryable === true,
+      errorCode: providerErrorCode(error),
+      errorMessage: error?.message,
+    }, env, timestamp);
+    return { kind: outcomeUnknown ? 'unknown' : 'failed', recorded };
+  }
+
+  try {
     const recorded = await recordResult({
       outboundMessageId: message.id,
       leaseToken: message.lease_token,
       status: 'SENT',
-      providerMessageId: result.providerMessageId,
+      providerMessageId: providerResult.providerMessageId,
     }, env, timestamp);
-    return { kind: 'sent', providerMessageId: result.providerMessageId, recorded };
-  } catch (error) {
-    const recorded = await recordResult({
-      outboundMessageId: message.id,
-      leaseToken: message.lease_token,
-      status: 'FAILED',
-      errorCode: providerErrorCode(error),
-      errorMessage: error?.message,
-    }, env, timestamp);
-    return { kind: 'failed', recorded };
+    if (recorded?.kind !== 'recorded') {
+      // A provider acceptance is not a durable SENT result until the lease-bound
+      // database write confirms both message and attempt state transitions.
+      // The lease-expiry path quarantines unresolved outcomes conservatively.
+      return { kind: 'unknown', reason: 'provider_accepted_result_not_persisted', recorded };
+    }
+    return { kind: 'sent', providerMessageId: providerResult.providerMessageId, recorded };
+  } catch {
+    // Meta accepted the request but persistence failed. Lease expiry will quarantine it.
+    return { kind: 'unknown', reason: 'provider_accepted_result_not_persisted' };
   }
 }
