@@ -87,7 +87,7 @@ async function loadAvailableCategories(env) {
 async function loadContext(event, env) {
   const row = await env.DB.prepare(`
     SELECT c.id AS customer_id, s.state, s.selected_category_id,
-      s.payment_method_claim, s.expires_at, s.revision
+      s.payment_method_claim, s.expires_at, s.revision, s.last_event_id AS last_event_id
     FROM customers c LEFT JOIN conversation_sessions s ON s.customer_id = c.id
     WHERE c.provider_user_id = ?
   `).bind(event.providerUserId).first();
