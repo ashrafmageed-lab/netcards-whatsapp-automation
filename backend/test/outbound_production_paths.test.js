@@ -248,3 +248,116 @@ test('schema v5 adds bounded retry metadata without changing existing outbound s
   );
   sqlite.close();
 });
+
+
+test('definite retryable rejection records exponential backoff and waits until due', async () => {
+  const { env, sqlite } = createD1Harness();
+  const timestamp = '2026-04-01T00:00:00.000Z';
+  await enqueueOutboundMessages('order-1', env, timestamp);
+  const message = sqlite.prepare(
+    "SELECT id FROM outbound_messages WHERE order_id = 'order-1' AND kind = 'CUSTOMER_TEXT'",
+  ).get();
+  const claimed = await claimOutboundMessage({ outboundMessageId: message.id }, env, timestamp);
+  assert.equal(claimed.kind, 'claimed');
+
+  const recorded = await recordOutboundResult({
+    outboundMessageId: message.id,
+    leaseToken: claimed.message.lease_token,
+    status: 'FAILED',
+    retryable: true,
+    errorCode: 'META_4',
+    errorMessage: 'Rate limit reached',
+  }, env, '2026-04-01T00:01:00.000Z');
+  assert.deepEqual(recorded, { kind: 'recorded', status: 'FAILED' });
+
+  const state = sqlite.prepare(
+    'SELECT status, delivery_uncertain, retryable, next_attempt_at, dead_lettered_at, attempts FROM outbound_messages WHERE id = ?',
+  ).get(message.id);
+  assert.deepEqual({ ...state }, {
+    status: 'FAILED',
+    delivery_uncertain: 0,
+    retryable: 1,
+    next_attempt_at: '2026-04-01T00:01:30.000Z',
+    dead_lettered_at: null,
+    attempts: 1,
+  });
+
+  const tooEarly = await claimOutboundMessage(
+    { outboundMessageId: message.id }, env, '2026-04-01T00:01:29.999Z',
+  );
+  assert.equal(tooEarly.kind, 'not_claimed');
+  const due = await claimOutboundMessage(
+    { outboundMessageId: message.id }, env, '2026-04-01T00:01:30.000Z',
+  );
+  assert.equal(due.kind, 'claimed');
+  assert.equal(due.message.attempts, 2);
+  sqlite.close();
+});
+
+test('permanent rejection is dead-lettered and cannot be claimed again', async () => {
+  const { env, sqlite } = createD1Harness();
+  const timestamp = '2026-04-01T00:00:00.000Z';
+  await enqueueOutboundMessages('order-1', env, timestamp);
+  const message = sqlite.prepare(
+    "SELECT id FROM outbound_messages WHERE order_id = 'order-1' AND kind = 'CUSTOMER_TEXT'",
+  ).get();
+  const claimed = await claimOutboundMessage({ outboundMessageId: message.id }, env, timestamp);
+  assert.equal(claimed.kind, 'claimed');
+
+  const recorded = await recordOutboundResult({
+    outboundMessageId: message.id,
+    leaseToken: claimed.message.lease_token,
+    status: 'FAILED',
+    retryable: false,
+    errorCode: 'HTTP_401',
+  }, env, '2026-04-01T00:01:00.000Z');
+  assert.deepEqual(recorded, { kind: 'recorded', status: 'FAILED' });
+
+  const state = sqlite.prepare(
+    'SELECT status, delivery_uncertain, retryable, next_attempt_at, dead_lettered_at FROM outbound_messages WHERE id = ?',
+  ).get(message.id);
+  assert.deepEqual({ ...state }, {
+    status: 'FAILED',
+    delivery_uncertain: 0,
+    retryable: 0,
+    next_attempt_at: null,
+    dead_lettered_at: '2026-04-01T00:01:00.000Z',
+  });
+  const retry = await claimOutboundMessage(
+    { outboundMessageId: message.id }, env, '2026-04-01T01:00:00.000Z',
+  );
+  assert.equal(retry.kind, 'not_claimed');
+  sqlite.close();
+});
+
+test('retryable failure at the configured attempt limit is dead-lettered', async () => {
+  const { env, sqlite } = createD1Harness();
+  const timestamp = '2026-04-01T00:00:00.000Z';
+  await enqueueOutboundMessages('order-1', env, timestamp);
+  const message = sqlite.prepare(
+    "SELECT id FROM outbound_messages WHERE order_id = 'order-1' AND kind = 'CUSTOMER_TEXT'",
+  ).get();
+  sqlite.prepare('UPDATE outbound_messages SET max_attempts = 1 WHERE id = ?').run(message.id);
+
+  const claimed = await claimOutboundMessage({ outboundMessageId: message.id }, env, timestamp);
+  assert.equal(claimed.kind, 'claimed');
+  const recorded = await recordOutboundResult({
+    outboundMessageId: message.id,
+    leaseToken: claimed.message.lease_token,
+    status: 'FAILED',
+    retryable: true,
+    errorCode: 'META_4',
+  }, env, '2026-04-01T00:01:00.000Z');
+  assert.deepEqual(recorded, { kind: 'recorded', status: 'FAILED' });
+
+  const state = sqlite.prepare(
+    'SELECT retryable, next_attempt_at, dead_lettered_at, attempts FROM outbound_messages WHERE id = ?',
+  ).get(message.id);
+  assert.deepEqual({ ...state }, {
+    retryable: 0,
+    next_attempt_at: null,
+    dead_lettered_at: '2026-04-01T00:01:00.000Z',
+    attempts: 1,
+  });
+  sqlite.close();
+});
