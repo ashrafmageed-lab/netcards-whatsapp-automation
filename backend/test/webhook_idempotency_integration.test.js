@@ -117,7 +117,7 @@ test('FAILED events are quarantined and never replayed automatically', async () 
   sqlite.close();
 });
 
-test('only one concurrent retry can claim a legacy RECEIVED event', async () => {
+test('legacy RECEIVED events are quarantined and never replayed automatically', async () => {
   const { env, sqlite } = createD1Harness();
   enableUnsignedTestMode(env);
   const hash = payloadHash(incomingMessage);
@@ -133,10 +133,12 @@ test('only one concurrent retry can claim a legacy RECEIVED event', async () => 
   ]);
   const results = await Promise.all(responses.map(readJson));
 
-  assert.deepEqual(results.map((result) => result.status), [200, 200]);
-  assert.equal(results.filter((result) => result.body.recorded === true).length, 1);
-  assert.equal(results.filter((result) => result.body.duplicate === true).length, 1);
-  assert.equal(sqlite.prepare("SELECT status FROM message_events WHERE provider_event_id = 'message:wamid.webhook-idempotency-1'").get().status, 'PROCESSED');
-  assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_RECEIVED'").get().count, 1);
+  assert.deepEqual(results.map((result) => result.status), [202, 202]);
+  assert.equal(results.every((result) => result.body.quarantined === true), true);
+  assert.equal(results.every((result) => result.body.status === 'RECEIVED'), true);
+  assert.equal(sqlite.prepare("SELECT status FROM message_events WHERE provider_event_id = 'message:wamid.webhook-idempotency-1'").get().status, 'RECEIVED');
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_RECEIVED'").get().count, 0);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM customers').get().count, 0);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM conversation_sessions').get().count, 0);
   sqlite.close();
 });
