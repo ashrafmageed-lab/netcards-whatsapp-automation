@@ -232,16 +232,12 @@ async function receiveWebhook(request, env) {
     }
 
     if (existing.status === 'RECEIVED') {
-      // Claim a legacy RECEIVED event with compare-and-set semantics.
-      const retryClaim = await env.DB.prepare(
-        "UPDATE message_events SET status = 'PROCESSING', last_seen_at = ? WHERE provider_event_id = ? AND payload_hash = ? AND status = 'RECEIVED'",
-      ).bind(timestamp, event.providerEventId, event.payloadHash).run();
-      if (Number(retryClaim?.meta?.changes ?? 0) !== 1) {
-        return json({ ok: true, duplicate: true, inProgress: true });
-      }
-    } else {
-      return json({ error: 'event_state_unavailable' }, 503);
+      // A legacy RECEIVED event may have partial side effects from a stopped worker.
+      // Quarantine it instead of replaying it without an idempotent side-effect ledger.
+      return json({ ok: true, duplicate: true, quarantined: true, status: 'RECEIVED' }, 202);
     }
+
+    return json({ error: 'event_state_unavailable' }, 503);
   }
 
   try {
