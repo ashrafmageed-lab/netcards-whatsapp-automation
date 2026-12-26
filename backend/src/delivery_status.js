@@ -39,7 +39,10 @@ export async function applyDeliveryStatus(event, env, updatedAt = new Date().toI
         WHEN ? = 'FAILED' AND status NOT IN ('DELIVERED', 'READ') THEN 'FAILED'
         ELSE status
       END,
-      last_error = CASE WHEN ? = 'FAILED' THEN ? ELSE last_error END,
+      last_error = CASE
+        WHEN ? = 'FAILED' AND status NOT IN ('DELIVERED', 'READ') THEN ?
+        ELSE last_error
+      END,
       updated_at = ?
     WHERE provider_message_id = ?
   `).bind(

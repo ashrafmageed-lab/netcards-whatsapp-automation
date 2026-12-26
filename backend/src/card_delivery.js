@@ -20,20 +20,22 @@ export function buildCardDeliveryText({ username, password, plan }) {
 export async function composeCardDeliveryContent({ message, env, decryptCardPassword }) {
   if (!message || typeof message !== 'object') throw new Error('message_required');
   if (message.kind !== 'CUSTOMER_TEXT') throw new Error('card_text_message_required');
+  const leaseToken = requiredString(message.lease_token, 'lease_token');
   if (typeof decryptCardPassword !== 'function') throw new Error('card_decryptor_required');
   if (!env?.DB?.prepare) throw new Error('database_required');
 
   const card = await env.DB.prepare(`
-    SELECT m.id AS outbound_message_id, m.kind, m.status AS message_status,
+    SELECT m.id AS outbound_message_id, m.kind, m.status AS message_status, m.lease_token,
       o.status AS order_status, c.status AS card_status,
       c.username, c.password_ciphertext, c.plan
     FROM outbound_messages m
     JOIN orders o ON o.id = m.order_id
     JOIN cards c ON c.id = o.card_id
-    WHERE m.id = ?
-  `).bind(message.id).first();
+    WHERE m.id = ? AND m.lease_token = ?
+  `).bind(message.id, leaseToken).first();
 
   if (!card || card.outbound_message_id !== message.id) throw new Error('card_delivery_record_not_found');
+  if (card.lease_token !== leaseToken) throw new Error('card_delivery_lease_mismatch');
   if (card.message_status !== 'PENDING' || card.order_status !== 'ISSUED' || card.card_status !== 'ISSUED') {
     throw new Error('card_delivery_state_not_ready');
   }

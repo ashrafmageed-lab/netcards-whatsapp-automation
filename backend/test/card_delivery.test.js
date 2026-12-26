@@ -10,12 +10,13 @@ const message = {
   lease_token: 'lease-card-1',
 };
 
-function fakeEnv(card) {
+function fakeEnv(card, onQuery) {
   return {
     DB: {
-      prepare() {
+      prepare(sql) {
         return {
-          bind() {
+          bind(...bindings) {
+            if (onQuery) onQuery(sql, bindings);
             return { first: async () => card };
           },
         };
@@ -31,19 +32,25 @@ test('builds bounded Arabic card delivery text in memory', () => {
   assert.match(body, /الباقة: daily/);
 });
 
-test('composes card content only for an issued order and issued card', async () => {
+test('composes card content only for an issued order and issued card with matching lease', async () => {
   const ciphertext = 'encrypted-value-never-returned';
+  let capturedSql = '';
+  let capturedBindings = [];
   const content = await composeCardDeliveryContent({
     message,
     env: fakeEnv({
       outbound_message_id: message.id,
       kind: 'CUSTOMER_TEXT',
       message_status: 'PENDING',
+      lease_token: message.lease_token,
       order_status: 'ISSUED',
       card_status: 'ISSUED',
       username: 'user-1',
       password_ciphertext: ciphertext,
       plan: 'daily',
+    }, (sql, bindings) => {
+      capturedSql = sql;
+      capturedBindings = bindings;
     }),
     decryptCardPassword: async (value) => {
       assert.equal(value, ciphertext);
@@ -51,8 +58,38 @@ test('composes card content only for an issued order and issued card', async () 
     },
   });
 
+  assert.match(capturedSql, /m\.lease_token\s*=\s*\?/);
+  assert.deepEqual(capturedBindings, [message.id, message.lease_token]);
   assert.match(content.body, /plain-password-only-in-memory/);
   assert.equal(JSON.stringify(content).includes(ciphertext), false);
+});
+
+test('rejects delivery when lease_token is missing or does not match', async () => {
+  await assert.rejects(
+    composeCardDeliveryContent({
+      message: { ...message, lease_token: '' },
+      env: fakeEnv(null),
+      decryptCardPassword: async () => 'password',
+    }),
+    /lease_token_required/,
+  );
+
+  await assert.rejects(
+    composeCardDeliveryContent({
+      message,
+      env: fakeEnv({
+        outbound_message_id: message.id,
+        message_status: 'PENDING',
+        lease_token: 'different-lease',
+        order_status: 'ISSUED',
+        card_status: 'ISSUED',
+        username: 'user-1',
+        password_ciphertext: 'ciphertext',
+      }),
+      decryptCardPassword: async () => 'password',
+    }),
+    /card_delivery_lease_mismatch/,
+  );
 });
 
 test('rejects delivery for non-issued or non-pending records', async () => {
@@ -62,6 +99,7 @@ test('rejects delivery for non-issued or non-pending records', async () => {
       env: fakeEnv({
         outbound_message_id: message.id,
         message_status: 'PENDING',
+        lease_token: message.lease_token,
         order_status: 'ISSUED',
         card_status: 'DELIVERED',
         username: 'user-1',
@@ -80,6 +118,7 @@ test('hides decryption failures behind a stable error', async () => {
       env: fakeEnv({
         outbound_message_id: message.id,
         message_status: 'PENDING',
+        lease_token: message.lease_token,
         order_status: 'ISSUED',
         card_status: 'ISSUED',
         username: 'user-1',

@@ -1,5 +1,6 @@
-import { normalizeWebhookEvent } from './whatsapp.js';
+import { normalizeWebhookEvent, normalizeWebhookEvents } from './whatsapp.js';
 import { applyDeliveryStatus } from './delivery_status.js';
+import { assertProductionSafeConfig, loadRuntimeConfig } from './runtime_config.js';
 import { sha256Hex, timingSafeEqual, verifyMetaSignature } from './security.js';
 import {
   SESSION_STATES,
@@ -20,6 +21,25 @@ import {
 } from './operations.js';
 import { operationsDashboardHtml } from './operations_dashboard.js';
 
+class ConfigurationError extends Error {
+  constructor(code) {
+    super(code);
+    this.name = 'ConfigurationError';
+    this.code = code;
+  }
+}
+
+function getRuntimeConfig(env) {
+  try {
+    const config = loadRuntimeConfig(env);
+    assertProductionSafeConfig(config);
+    return config;
+  } catch (error) {
+    const code = error instanceof Error ? error.message : 'invalid_runtime_config';
+    throw new ConfigurationError(code);
+  }
+}
+
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -32,7 +52,8 @@ function unauthorized() {
 }
 
 function requireAdmin(request, env) {
-  const expected = env.ADMIN_API_SECRET;
+  const config = getRuntimeConfig(env);
+  const expected = config.secrets.adminApiSecret;
   const authorization = request.headers.get('authorization') ?? '';
   const provided = authorization.startsWith('Bearer ')
     ? authorization.slice('Bearer '.length)
@@ -164,36 +185,20 @@ async function processConversation(event, env, timestamp) {
 }
 
 async function verifyWebhook(request, env) {
+  const config = getRuntimeConfig(env);
   const mode = new URL(request.url).searchParams.get('hub.mode');
   const token = new URL(request.url).searchParams.get('hub.verify_token');
   const challenge = new URL(request.url).searchParams.get('hub.challenge');
-  if (mode !== 'subscribe' || !token || !env.WHATSAPP_VERIFY_TOKEN || !challenge) {
+  if (mode !== 'subscribe' || !token || !config.secrets.verifyToken || !challenge) {
     return json({ error: 'invalid verification request' }, 400);
   }
-  if (!timingSafeEqual(token, env.WHATSAPP_VERIFY_TOKEN)) {
+  if (!timingSafeEqual(token, config.secrets.verifyToken)) {
     return json({ error: 'verification failed' }, 403);
   }
   return new Response(challenge, { status: 200, headers: { 'content-type': 'text/plain' } });
 }
 
-async function receiveWebhook(request, env) {
-  const rawBody = await request.text();
-  const signature = request.headers.get('x-hub-signature-256');
-  const allowUnsignedDevelopment = env.ALLOW_UNSIGNED_WEBHOOKS === 'true';
-  if (!allowUnsignedDevelopment) {
-    const valid = await verifyMetaSignature(rawBody, signature, env.WHATSAPP_APP_SECRET);
-    if (!valid) return json({ error: 'invalid signature' }, 401);
-  }
-
-  let payload;
-  try {
-    payload = JSON.parse(rawBody);
-  } catch {
-    return json({ error: 'invalid json' }, 400);
-  }
-
-  const event = await normalizeWebhookEvent(payload);
-  const timestamp = now();
+async function processSingleWebhookEvent(event, rawBody, env, timestamp) {
   const result = await env.DB.prepare(`
     INSERT OR IGNORE INTO message_events
       (provider_event_id, payload_hash, event_type, payload_json, first_seen_at, last_seen_at)
@@ -214,7 +219,9 @@ async function receiveWebhook(request, env) {
     await env.DB.prepare(
       'UPDATE message_events SET last_seen_at = ?, status = CASE WHEN status = \'FAILED\' THEN \'PROCESSING\' ELSE status END WHERE provider_event_id = ?',
     ).bind(timestamp, event.providerEventId).run();
-    if (existing?.status === 'PROCESSED') return json({ ok: true, duplicate: true });
+    if (existing?.status === 'PROCESSED') {
+      return { ok: true, duplicate: true, providerEventId: event.providerEventId };
+    }
   }
 
   try {
@@ -242,13 +249,61 @@ async function receiveWebhook(request, env) {
       "UPDATE message_events SET status = 'PROCESSED', processed_at = ? WHERE provider_event_id = ?",
     ).bind(timestamp, event.providerEventId).run();
     // Phase 2 stores customers/sessions and previews replies only. No card is claimed and no message is sent.
-    return json({ ok: true, recorded: true, conversation, delivery });
+    return { ok: true, recorded: true, providerEventId: event.providerEventId, conversation, delivery };
   } catch (error) {
     await env.DB.prepare(
       "UPDATE message_events SET status = 'FAILED' WHERE provider_event_id = ?",
     ).bind(event.providerEventId).run();
     throw error;
   }
+}
+
+async function receiveWebhook(request, env) {
+  const config = getRuntimeConfig(env);
+  const rawBody = await request.text();
+  const signature = request.headers.get('x-hub-signature-256');
+  if (!config.allowUnsignedWebhooks) {
+    const valid = await verifyMetaSignature(rawBody, signature, config.secrets.appSecret);
+    if (!valid) return json({ error: 'invalid signature' }, 401);
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(rawBody);
+  } catch {
+    return json({ error: 'invalid json' }, 400);
+  }
+
+  const events = await normalizeWebhookEvents(payload);
+  const timestamp = now();
+  if (events.length === 1) {
+    const single = await processSingleWebhookEvent(events[0], rawBody, env, timestamp);
+    if (single.duplicate) return json({ ok: true, duplicate: true });
+    return json({
+      ok: true,
+      recorded: true,
+      conversation: single.conversation,
+      delivery: single.delivery,
+    });
+  }
+
+  const results = [];
+  let processed = 0;
+  let duplicates = 0;
+  for (const event of events) {
+    const outcome = await processSingleWebhookEvent(event, rawBody, env, timestamp);
+    if (outcome.duplicate) duplicates += 1;
+    else processed += 1;
+    results.push(outcome);
+  }
+  return json({
+    ok: true,
+    batch: true,
+    total: events.length,
+    processed,
+    duplicates,
+    results,
+  });
 }
 
 async function listCategories(request, env) {
@@ -392,40 +447,44 @@ export default {
         });
       }
       if (request.method === 'GET' && url.pathname === '/webhooks/whatsapp') {
-        return verifyWebhook(request, env);
+        return await verifyWebhook(request, env);
       }
       if (request.method === 'POST' && url.pathname === '/webhooks/whatsapp') {
-        return receiveWebhook(request, env);
+        return await receiveWebhook(request, env);
       }
       if (request.method === 'GET' && url.pathname === '/api/admin/categories') {
-        return listCategories(request, env);
+        return await listCategories(request, env);
       }
       if (request.method === 'GET' && url.pathname === '/api/admin/inventory') {
-        return listInventory(request, env);
+        return await listInventory(request, env);
       }
       if (request.method === 'POST' && url.pathname === '/api/admin/orders/reserve') {
-        return reserveOrder(request, env);
+        return await reserveOrder(request, env);
       }
       if (request.method === 'POST' && url.pathname === '/api/admin/orders/confirm') {
-        return confirmReservedOrder(request, env);
+        return await confirmReservedOrder(request, env);
       }
       if (request.method === 'POST' && url.pathname === '/api/admin/outbound/claim') {
-        return claimOutbound(request, env);
+        return await claimOutbound(request, env);
       }
       if (request.method === 'POST' && url.pathname === '/api/admin/outbound/result') {
-        return recordOutbound(request, env);
+        return await recordOutbound(request, env);
       }
       if (request.method === 'GET' && url.pathname === '/api/admin/operations/summary') {
-        return operationsSummary(request, env);
+        return await operationsSummary(request, env);
       }
       if (request.method === 'GET' && url.pathname === '/api/admin/operations/messages') {
-        return operationsMessages(request, env);
+        return await operationsMessages(request, env);
       }
       if (request.method === 'GET' && url.pathname === '/api/admin/operations/attempts') {
-        return operationsAttempts(request, env);
+        return await operationsAttempts(request, env);
       }
       return json({ error: 'not found' }, 404);
     } catch (error) {
+      if (error instanceof ConfigurationError) {
+        console.error('configuration_error', error.code);
+        return json({ error: 'configuration_error' }, 500);
+      }
       console.error('request_failed', error instanceof Error ? error.message : 'unknown');
       return json({ error: 'internal server error' }, 500);
     }
@@ -436,6 +495,7 @@ export {
   listCategories,
   listInventory,
   normalizeWebhookEvent,
+  normalizeWebhookEvents,
   processConversation,
   confirmOrder,
   confirmReservedOrder,
