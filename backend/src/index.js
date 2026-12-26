@@ -435,6 +435,7 @@ async function operationsMessages(request, env) {
     limit: params.get('limit'),
     status: params.get('status'),
     kind: params.get('kind'),
+    deadLetter: params.get('deadLetter'),
   }));
 }
 
