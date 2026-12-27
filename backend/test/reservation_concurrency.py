@@ -8,8 +8,8 @@ ROOT = Path(__file__).parents[1]
 SCHEMA = (ROOT / 'migrations/0001_initial.sql').read_text()
 MIGRATION = (ROOT / 'migrations/0002_conversation_sessions.sql').read_text()
 
-with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
-    path = db_file.name
+with tempfile.TemporaryDirectory() as temp_dir:
+    path = str(Path(temp_dir) / 'reservation-concurrency.sqlite')
     setup = sqlite3.connect(path)
     setup.executescript(SCHEMA)
     setup.executescript(MIGRATION)
@@ -37,7 +37,7 @@ with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
             updated = conn.execute(
                 """UPDATE cards SET status='RESERVED', order_id=?, updated_at=?
                    WHERE id=(SELECT id FROM cards WHERE category_id=? AND status='AVAILABLE'
-                             ORDER BY created_at ASC, id ASC LIMIT 1)
+                             ORDER BY RANDOM() LIMIT 1)
                      AND status='AVAILABLE'""",
                 (order_id, timestamp, 'daily'),
             ).rowcount
@@ -71,9 +71,13 @@ with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
     confirm_barrier = threading.Barrier(8)
     confirm_results = []
     confirm_lock = threading.Lock()
-    target_order = sqlite3.connect(path).execute(
-        "SELECT id FROM orders ORDER BY id LIMIT 1"
-    ).fetchone()[0]
+    target_conn = sqlite3.connect(path)
+    try:
+        target_order = target_conn.execute(
+            "SELECT id FROM orders ORDER BY id LIMIT 1"
+        ).fetchone()[0]
+    finally:
+        target_conn.close()
 
     def confirm(index):
         conn = sqlite3.connect(path, timeout=10, isolation_level=None)

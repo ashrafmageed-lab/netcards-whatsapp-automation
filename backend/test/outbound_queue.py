@@ -12,8 +12,8 @@ MIGRATION_4 = (ROOT / 'migrations/0004_ambiguous_delivery_quarantine.sql').read_
 MIGRATION_5 = (ROOT / 'migrations/0005_outbound_retry_backoff.sql').read_text()
 MIGRATION_6 = (ROOT / 'migrations/0006_atomic_conversation_outbox.sql').read_text()
 
-with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
-    path = db_file.name
+with tempfile.TemporaryDirectory() as temp_dir:
+    path = str(Path(temp_dir) / 'outbound-queue.sqlite')
     setup = sqlite3.connect(path)
     setup.executescript(SCHEMA)
     setup.executescript(MIGRATION_2)
