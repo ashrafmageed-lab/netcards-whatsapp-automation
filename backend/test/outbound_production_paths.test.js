@@ -227,12 +227,12 @@ test('schema v6 retains bounded retry metadata and adds atomic conversation outb
   sqlite.prepare(`
     INSERT INTO outbound_messages(
       id, order_id, recipient_provider_user_id, kind, status, attempts, created_at, updated_at
-    ) VALUES ('outbound-v5', 'order-1', 'wa-user-1', 'CUSTOMER_TEXT', 'PENDING', 0, ?, ?)
+    ) VALUES ('outbound-v6', 'order-1', 'wa-user-1', 'CUSTOMER_TEXT', 'PENDING', 0, ?, ?)
   `).run(timestamp, timestamp);
 
   const message = sqlite.prepare(`
     SELECT next_attempt_at, max_attempts, dead_lettered_at, delivery_uncertain, retryable
-    FROM outbound_messages WHERE id = 'outbound-v5'
+    FROM outbound_messages WHERE id = 'outbound-v6'
   `).get();
   assert.deepEqual({ ...message }, {
     next_attempt_at: null,
@@ -244,6 +244,34 @@ test('schema v6 retains bounded retry metadata and adds atomic conversation outb
 
   assert.equal(
     sqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'index' AND name = 'idx_outbound_retry_due'").get().count,
+    1,
+  );
+
+  const columnNames = (table) => new Set(
+    sqlite.prepare(`PRAGMA table_info(${table})`).all().map((column) => column.name),
+  );
+  for (const column of [
+    'processing_token',
+    'processing_lease_expires_at',
+    'processing_attempts',
+    'conversation_required',
+    'conversation_customer_id',
+    'conversation_committed',
+  ]) {
+    assert.equal(columnNames('message_events').has(column), true, `message_events.${column}`);
+  }
+  for (const column of ['revision', 'last_event_id']) {
+    assert.equal(columnNames('conversation_sessions').has(column), true, `conversation_sessions.${column}`);
+  }
+  for (const column of ['body', 'source_event_id']) {
+    assert.equal(columnNames('outbound_messages').has(column), true, `outbound_messages.${column}`);
+  }
+  assert.equal(
+    sqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'index' AND name = 'idx_outbound_source_event'").get().count,
+    1,
+  );
+  assert.equal(
+    sqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_message_event_conversation_completion'").get().count,
     1,
   );
   sqlite.close();
