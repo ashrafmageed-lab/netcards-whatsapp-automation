@@ -95,29 +95,29 @@ export async function listDueOutboundTextMessageIds(
       AND (m.next_attempt_at IS NULL OR m.next_attempt_at <= ?)
       AND (m.lease_expires_at IS NULL OR m.lease_expires_at <= ?)
       AND (
-        m.order_id IS NULL
+        m.order_id IS NOT NULL
         OR NOT EXISTS (
           SELECT 1
           FROM orders linked_order
           JOIN message_events linked_event
             ON linked_order.idempotency_key = 'wa-event:' || linked_event.provider_event_id
-          WHERE linked_order.id = m.order_id
+          WHERE linked_event.provider_event_id = m.source_event_id
         )
         OR EXISTS (
           SELECT 1
           FROM orders linked_order
           JOIN message_events linked_event
             ON linked_order.idempotency_key = 'wa-event:' || linked_event.provider_event_id
-          JOIN outbound_messages customer_reply
-            ON customer_reply.source_event_id = linked_event.provider_event_id
-            AND customer_reply.order_id IS NULL
-            AND customer_reply.kind = 'CUSTOMER_TEXT'
-          WHERE linked_order.id = m.order_id
-            AND customer_reply.status IN ('SENT', 'DELIVERED', 'READ')
+          JOIN outbound_messages card_text
+            ON card_text.order_id = linked_order.id
+            AND card_text.kind = 'CUSTOMER_TEXT'
+          WHERE linked_event.provider_event_id = m.source_event_id
+            AND linked_order.status = 'ISSUED'
+            AND card_text.status IN ('SENT', 'DELIVERED', 'READ')
         )
       )
     ORDER BY m.created_at ASC,
-      CASE WHEN m.order_id IS NULL THEN 0 ELSE 1 END ASC,
+      CASE WHEN m.order_id IS NOT NULL THEN 0 ELSE 1 END ASC,
       m.id ASC
     LIMIT ?
   `).bind(
