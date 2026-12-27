@@ -10,8 +10,8 @@ MIGRATION_2 = (ROOT / 'migrations/0002_conversation_sessions.sql').read_text()
 MIGRATION_3 = (ROOT / 'migrations/0003_outbound_delivery_queue.sql').read_text()
 MIGRATION_4 = (ROOT / 'migrations/0004_ambiguous_delivery_quarantine.sql').read_text()
 
-with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
-    path = db_file.name
+with tempfile.TemporaryDirectory() as temp_dir:
+    path = str(Path(temp_dir) / 'test.sqlite')
     setup = sqlite3.connect(path)
     setup.executescript(SCHEMA)
     setup.executescript(MIGRATION_2)
