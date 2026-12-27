@@ -802,3 +802,115 @@ test('WhatsApp automatic issuance randomly selects one whole available card reco
 
   sqlite.close();
 });
+
+
+test('stale SENT webhook cannot downgrade a FAILED outbound message', async () => {
+  const { env, sqlite } = createWebhookHarness();
+  enableUnsignedTestMode(env);
+  const providerMessageId = 'wamid.failed-then-stale-sent';
+  const timestamp = '2026-12-27T09:30:00.000Z';
+
+  sqlite.prepare(`
+    INSERT INTO outbound_messages(
+      id, recipient_provider_user_id, kind, provider_message_id, status, created_at, updated_at
+    ) VALUES (?, ?, 'CUSTOMER_TEXT', ?, 'FAILED', ?, ?)
+  `).run('outbound-failed-stale-sent', '201000000000', providerMessageId, timestamp, timestamp);
+
+  const payload = {
+    object: 'whatsapp_business_account',
+    entry: [{
+      id: 'entry-stale-sent',
+      changes: [{
+        field: 'messages',
+        value: {
+          statuses: [{
+            id: providerMessageId,
+            status: 'sent',
+            timestamp: '1790000000',
+            recipient_id: '201000000000',
+          }],
+        },
+      }],
+    }],
+  };
+
+  const response = await worker.fetch(webhookRequest(payload), env);
+  assert.equal(response.status, 200);
+  assert.equal(
+    sqlite.prepare('SELECT status FROM outbound_messages WHERE id = ?')
+      .get('outbound-failed-stale-sent').status,
+    'FAILED',
+  );
+  assert.equal(
+    sqlite.prepare('SELECT status FROM message_events WHERE provider_event_id = ?')
+      .get(`status:${providerMessageId}:sent`).status,
+    'PROCESSED',
+  );
+  sqlite.close();
+});
+
+test('admin reconciliation of a stale SENT event preserves FAILED outbound status', async () => {
+  const { env, sqlite } = createWebhookHarness();
+  env.ADMIN_API_SECRET = 'test-admin-secret';
+  const providerMessageId = 'wamid.failed-admin-stale-sent';
+  const providerEventId = `status:${providerMessageId}:sent`;
+  const timestamp = '2026-12-27T09:40:00.000Z';
+
+  const payload = {
+    object: 'whatsapp_business_account',
+    entry: [{
+      id: 'entry-admin-stale-sent',
+      changes: [{
+        field: 'messages',
+        value: {
+          statuses: [{
+            id: providerMessageId,
+            status: 'sent',
+            timestamp: '1790000000',
+            recipient_id: '201000000000',
+          }],
+        },
+      }],
+    }],
+  };
+
+  sqlite.prepare(`
+    INSERT INTO outbound_messages(
+      id, recipient_provider_user_id, kind, provider_message_id, status, created_at, updated_at
+    ) VALUES (?, ?, 'CUSTOMER_TEXT', ?, 'FAILED', ?, ?)
+  `).run('outbound-admin-failed-stale-sent', '201000000000', providerMessageId, timestamp, timestamp);
+
+  sqlite.prepare(`
+    INSERT INTO message_events(
+      provider_event_id, payload_hash, event_type, payload_json, status, first_seen_at, last_seen_at
+    ) VALUES (?, ?, 'status.sent', ?, 'FAILED', ?, ?)
+  `).run(providerEventId, 'stale-sent-payload-hash', JSON.stringify(payload), timestamp, timestamp);
+
+  const response = await worker.fetch(new Request(
+    'https://example.test/api/admin/webhooks/delivery-status/reconcile',
+    {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer test-admin-secret',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ providerEventId }),
+    },
+  ), env);
+
+  const body = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(body.reconciled, true);
+  assert.equal(body.resent, false);
+  assert.equal(
+    sqlite.prepare('SELECT status FROM outbound_messages WHERE id = ?')
+      .get('outbound-admin-failed-stale-sent').status,
+    'FAILED',
+  );
+  assert.equal(
+    sqlite.prepare('SELECT status FROM message_events WHERE provider_event_id = ?')
+      .get(providerEventId).status,
+    'PROCESSED',
+  );
+  sqlite.close();
+});
