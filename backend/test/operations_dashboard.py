@@ -11,15 +11,16 @@ with tempfile.TemporaryDirectory() as temp_dir:
     conn.execute("INSERT INTO categories(id, name, created_at, updated_at) VALUES ('daily', 'Daily', '2026-01-01', '2026-01-01')")
     conn.execute("INSERT INTO customers(id, provider_user_id, created_at, updated_at) VALUES ('customer-1', 'wa-1', '2026-01-01', '2026-01-01')")
     conn.execute("INSERT INTO orders(id, customer_id, category_id, payment_method_claim, status, idempotency_key, created_at, updated_at) VALUES ('order-1', 'customer-1', 'daily', 'CASH', 'ISSUED', 'key-1', '2026-01-01', '2026-01-01')")
+    conn.execute("INSERT INTO orders(id, customer_id, category_id, payment_method_claim, status, idempotency_key, created_at, updated_at) VALUES ('order-2', 'customer-1', 'daily', 'CASH', 'ISSUED', 'key-2', '2026-01-01', '2026-01-01')")
     conn.executemany(
         """INSERT INTO outbound_messages(id, order_id, recipient_provider_user_id, kind, status, attempts,
            lease_token, lease_expires_at, last_error, created_at, updated_at)
-           VALUES (?, 'order-1', 'wa-1', ?, ?, ?, ?, ?, ?, ?, ?)""",
+           VALUES (?, ?, 'wa-1', ?, ?, ?, ?, ?, ?, ?, ?)""",
         [
-            ('message-pending', 'CUSTOMER_TEXT', 'PENDING', 2, 'lease-active', '2026-05-01T00:05:00Z', None, '2026-05-01T00:00:00Z', '2026-05-01T00:00:00Z'),
-            ('message-failed', 'CUSTOMER_IMAGE', 'FAILED', 3, 'lease-expired', '2026-04-30T23:00:00Z', 'PROVIDER_500', '2026-05-01T00:00:00Z', '2026-05-01T00:01:00Z'),
-            ('message-sent', 'ADMIN_NOTIFICATION', 'SENT', 1, None, None, None, '2026-05-01T00:00:00Z', '2026-05-01T00:02:00Z'),
-            ('message-dead-letter', 'CUSTOMER_TEXT', 'FAILED', 5, None, None, 'HTTP_401', '2026-05-01T00:00:00Z', '2026-05-01T00:02:30Z'),
+            ('message-pending', 'order-1', 'CUSTOMER_TEXT', 'PENDING', 2, 'lease-active', '2026-05-01T00:05:00Z', None, '2026-05-01T00:00:00Z', '2026-05-01T00:00:00Z'),
+            ('message-failed', 'order-1', 'CUSTOMER_IMAGE', 'FAILED', 3, 'lease-expired', '2026-04-30T23:00:00Z', 'PROVIDER_500', '2026-05-01T00:00:00Z', '2026-05-01T00:01:00Z'),
+            ('message-sent', 'order-1', 'ADMIN_NOTIFICATION', 'SENT', 1, None, None, None, '2026-05-01T00:00:00Z', '2026-05-01T00:02:00Z'),
+            ('message-dead-letter', 'order-2', 'CUSTOMER_TEXT', 'FAILED', 5, None, None, 'HTTP_401', '2026-05-01T00:00:00Z', '2026-05-01T00:02:30Z'),
         ],
     )
     conn.executemany(
