@@ -303,6 +303,36 @@ async function operationsAttempts(request, env) {
   }));
 }
 
+async function operationsWebhookEvents(request, env) {
+  if (!requireAdmin(request, env)) return unauthorized();
+  const params = new URL(request.url).searchParams;
+  const requestedLimit = params.get('limit') === null ? 50 : Number(params.get('limit'));
+  if (!Number.isInteger(requestedLimit) || requestedLimit < 1) {
+    return json({ error: 'invalid_limit' }, 400);
+  }
+  const limit = Math.min(requestedLimit, 100);
+  const requestedStatus = params.get('status')?.trim().toUpperCase() ?? '';
+  const allowedStatuses = new Set(['RECEIVED', 'PROCESSING', 'PROCESSED', 'FAILED']);
+  if (requestedStatus && !allowedStatuses.has(requestedStatus)) {
+    return json({ error: 'invalid_status' }, 400);
+  }
+
+  const where = requestedStatus ? 'WHERE status = ?' : '';
+  const bindings = requestedStatus ? [requestedStatus, limit] : [limit];
+  const result = await env.DB.prepare(`
+    SELECT provider_event_id, payload_hash, event_type, status,
+      first_seen_at, last_seen_at, processed_at, processing_attempts,
+      processing_lease_expires_at, conversation_required, conversation_committed
+    FROM message_events
+    ${where}
+    ORDER BY first_seen_at DESC, provider_event_id ASC
+    LIMIT ?
+  `).bind(...bindings).all();
+
+  // Deliberately omit payload_json and all raw customer message content.
+  return json({ events: result.results ?? [], limit });
+}
+
 const SCHEDULED_DISPATCH_LIMIT = 10;
 
 function hasActiveCardEncryptionKey(env) {
@@ -426,6 +456,9 @@ export default {
       if (request.method === 'GET' && url.pathname === '/api/admin/operations/attempts') {
         return operationsAttempts(request, env);
       }
+      if (request.method === 'GET' && url.pathname === '/api/admin/webhooks/events') {
+        return operationsWebhookEvents(request, env);
+      }
       return json({ error: 'not found' }, 404);
     } catch (error) {
       console.error('request_failed', error instanceof Error ? error.message : 'unknown');
@@ -448,6 +481,7 @@ export {
   operationsSummary,
   operationsMessages,
   operationsAttempts,
+  operationsWebhookEvents,
   reserveOrder,
   reserveCard,
   sha256Hex,
