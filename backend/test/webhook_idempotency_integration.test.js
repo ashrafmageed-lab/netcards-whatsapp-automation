@@ -411,7 +411,9 @@ test('admin webhook event inspection is authenticated, bounded, and redacts raw 
   assert.equal(unauthorized.status, 401);
 
   const response = await worker.fetch(
-    new Request('https://example.test/api/admin/webhooks/events?status=PROCESSED&limit=500'),
+    new Request('https://example.test/api/admin/webhooks/events?status=PROCESSED&limit=500', {
+      headers: { authorization: 'Bearer test-admin-secret' },
+    }),
     env,
   );
   const body = await response.json();
@@ -669,6 +671,7 @@ test('admin conversation recovery refuses when a later committed message exists 
   const eventId = 'message:wamid.recovery-between';
   const payload = structuredClone(incomingMessage);
   payload.entry[0].changes[0].value.messages[0].id = 'wamid.recovery-between';
+  payload.entry[0].changes[0].value.messages[0].from = providerUserId;
 
   sqlite.prepare(`
     INSERT INTO message_events(
