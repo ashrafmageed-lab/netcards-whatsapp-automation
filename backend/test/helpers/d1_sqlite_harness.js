@@ -16,24 +16,27 @@ export function createD1Harness({ includeIssuedOrder = true, includeCustomer = t
     sqlite.exec(readFileSync(fileURLToPath(new URL(path, import.meta.url)), 'utf8'));
   }
 
+  function createStatement(sql, values = []) {
+    return {
+      bind(...boundValues) {
+        return createStatement(sql, boundValues);
+      },
+      async run() {
+        const result = sqlite.prepare(sql).run(...values);
+        return { meta: { changes: Number(result.changes) } };
+      },
+      async first() {
+        return sqlite.prepare(sql).get(...values) ?? null;
+      },
+      async all() {
+        return { results: sqlite.prepare(sql).all(...values) };
+      },
+    };
+  }
+
   const DB = {
     prepare(sql) {
-      return {
-        bind(...values) {
-          return {
-            async run() {
-              const result = sqlite.prepare(sql).run(...values);
-              return { meta: { changes: Number(result.changes) } };
-            },
-            async first() {
-              return sqlite.prepare(sql).get(...values) ?? null;
-            },
-            async all() {
-              return { results: sqlite.prepare(sql).all(...values) };
-            },
-          };
-        },
-      };
+      return createStatement(sql);
     },
     async batch(statements) {
       sqlite.exec('BEGIN IMMEDIATE');
