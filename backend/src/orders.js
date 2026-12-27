@@ -50,7 +50,7 @@ export async function reserveCard(input, env, timestamp = new Date().toISOString
     WHERE id = (
       SELECT id FROM cards
       WHERE category_id = ? AND status = 'AVAILABLE'
-      ORDER BY created_at ASC, id ASC
+      ORDER BY RANDOM()
       LIMIT 1
     )
     AND status = 'AVAILABLE'
@@ -142,7 +142,7 @@ export async function confirmOrder(input, env, timestamp = new Date().toISOStrin
 
   const completeSession = env.DB.prepare(`
     UPDATE conversation_sessions
-    SET state = 'COMPLETED', updated_at = ?
+    SET state = 'COMPLETED', updated_at = ?, revision = revision + 1, last_event_id = NULL
     WHERE customer_id = (
       SELECT customer_id FROM orders WHERE id = ? AND status = 'ISSUED'
     )

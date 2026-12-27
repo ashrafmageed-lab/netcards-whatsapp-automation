@@ -1,6 +1,13 @@
 const OUTBOUND_KINDS = new Set(['CUSTOMER_TEXT', 'CUSTOMER_IMAGE']);
 const RESULT_STATUSES = new Set(['SENT', 'FAILED', 'UNKNOWN']);
 const LEASE_MS = 5 * 60 * 1000;
+const BASE_RETRY_DELAY_MS = 30 * 1000;
+const MAX_RETRY_DELAY_MS = 30 * 60 * 1000;
+
+function computeRetryDelayMs(attemptNo) {
+  const normalized = Number.isInteger(attemptNo) && attemptNo > 0 ? attemptNo : 1;
+  return Math.min(BASE_RETRY_DELAY_MS * (2 ** (normalized - 1)), MAX_RETRY_DELAY_MS);
+}
 
 function newId(prefix) {
   return `${prefix}_${crypto.randomUUID()}`;
@@ -63,6 +70,66 @@ export async function enqueueOutboundMessages(orderId, env, timestamp = new Date
   return { queued: Math.min(queued, 2) };
 }
 
+export async function listDueOutboundTextMessageIds(
+  env,
+  timestamp = new Date().toISOString(),
+  limit = 10,
+  includeCardMessages = false,
+) {
+  const timestampMs = Date.parse(timestamp);
+  if (!Number.isFinite(timestampMs)) throw new Error('outbound_dispatch_timestamp_invalid');
+  const boundedLimit = Number.isInteger(limit) ? Math.max(1, Math.min(limit, 50)) : 10;
+  const serviceWindowStart = new Date(timestampMs - 24 * 60 * 60 * 1000).toISOString();
+  const result = await env.DB.prepare(`
+    SELECT m.id
+    FROM outbound_messages m
+    JOIN customers c ON c.provider_user_id = m.recipient_provider_user_id
+    WHERE m.kind = 'CUSTOMER_TEXT'
+      AND (m.order_id IS NOT NULL OR m.body IS NOT NULL)
+      AND (m.order_id IS NULL OR ? = 1)
+      AND c.last_seen_at IS NOT NULL AND c.last_seen_at >= ?
+      AND m.delivery_uncertain = 0
+      AND m.dead_lettered_at IS NULL
+      AND m.attempts < m.max_attempts
+      AND (m.status = 'PENDING' OR (m.status = 'FAILED' AND m.retryable = 1))
+      AND (m.next_attempt_at IS NULL OR m.next_attempt_at <= ?)
+      AND (m.lease_expires_at IS NULL OR m.lease_expires_at <= ?)
+      AND (
+        m.order_id IS NOT NULL
+        OR NOT EXISTS (
+          SELECT 1
+          FROM orders linked_order
+          JOIN message_events linked_event
+            ON linked_order.idempotency_key = 'wa-event:' || linked_event.provider_event_id
+          WHERE linked_event.provider_event_id = m.source_event_id
+        )
+        OR EXISTS (
+          SELECT 1
+          FROM orders linked_order
+          JOIN message_events linked_event
+            ON linked_order.idempotency_key = 'wa-event:' || linked_event.provider_event_id
+          JOIN outbound_messages card_text
+            ON card_text.order_id = linked_order.id
+            AND card_text.kind = 'CUSTOMER_TEXT'
+          WHERE linked_event.provider_event_id = m.source_event_id
+            AND linked_order.status = 'ISSUED'
+            AND card_text.status IN ('SENT', 'DELIVERED', 'READ')
+        )
+      )
+    ORDER BY m.created_at ASC,
+      CASE WHEN m.order_id IS NOT NULL THEN 0 ELSE 1 END ASC,
+      m.id ASC
+    LIMIT ?
+  `).bind(
+    includeCardMessages ? 1 : 0,
+    serviceWindowStart,
+    timestamp,
+    timestamp,
+    boundedLimit,
+  ).all();
+  return (result?.results ?? []).map((row) => row.id);
+}
+
 export async function claimOutboundMessage(input, env, timestamp = new Date().toISOString()) {
   const validation = validateOutboundMessageInput(input);
   if (!validation.ok) return { kind: 'invalid', error: validation.error };
@@ -110,7 +177,10 @@ export async function claimOutboundMessage(input, env, timestamp = new Date().to
         lease_expires_at = ?,
         updated_at = ?
     WHERE id = ? AND delivery_uncertain = 0
+      AND dead_lettered_at IS NULL
+      AND attempts < max_attempts
       AND (status = 'PENDING' OR (status = 'FAILED' AND retryable = 1))
+      AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
       AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
   `).bind(
     timestamp,
@@ -118,6 +188,7 @@ export async function claimOutboundMessage(input, env, timestamp = new Date().to
     leaseExpiresAt,
     timestamp,
     input.outboundMessageId,
+    timestamp,
     timestamp,
   );
   const attempt = env.DB.prepare(`
@@ -138,7 +209,7 @@ export async function claimOutboundMessage(input, env, timestamp = new Date().to
   }
 
   const message = await env.DB.prepare(`
-    SELECT id, order_id, recipient_provider_user_id, kind, status, attempts, delivery_uncertain, retryable, lease_token, lease_expires_at
+    SELECT id, order_id, recipient_provider_user_id, kind, body, source_event_id, status, attempts, max_attempts, delivery_uncertain, retryable, next_attempt_at, dead_lettered_at, lease_token, lease_expires_at
     FROM outbound_messages WHERE id = ?
   `).bind(input.outboundMessageId).first();
   return { kind: 'claimed', message };
@@ -147,33 +218,58 @@ export async function claimOutboundMessage(input, env, timestamp = new Date().to
 export async function recordOutboundResult(input, env, timestamp = new Date().toISOString()) {
   const validation = validateOutboundResultInput(input);
   if (!validation.ok) return { kind: 'invalid', error: validation.error };
+
   const storedStatus = input.status === 'UNKNOWN' ? 'FAILED' : input.status;
   const deliveryUncertain = input.status === 'UNKNOWN' ? 1 : 0;
-  const retryable = input.status === 'FAILED' && input.retryable === true ? 1 : 0;
+  const requestedRetryable = input.status === 'FAILED' && input.retryable === true;
   const errorMessage = input.status !== 'SENT' ? String(input.errorMessage ?? '').slice(0, 1000) : null;
   const providerMessageId = input.status === 'SENT' ? input.providerMessageId : null;
 
-  // D1 batch runs these statements atomically. Guard the message transition with
-  // the matching CLAIMED attempt so a missing/mismatched attempt cannot leave a
-  // message updated on its own. The second statement is guarded by the exact
-  // message transition above, preventing an orphan attempt update.
+  // Read only the row owned by this lease and its still-CLAIMED attempt.
+  // The subsequent D1 batch repeats both guards atomically before changing either record.
+  const current = await env.DB.prepare(`
+    SELECT m.attempts, m.max_attempts
+    FROM outbound_messages m
+    WHERE m.id = ? AND m.status = 'PENDING' AND m.lease_token = ?
+      AND EXISTS (
+        SELECT 1 FROM outbound_attempts a
+        WHERE a.outbound_message_id = m.id
+          AND a.lease_token = ? AND a.status = 'CLAIMED'
+      )
+  `).bind(input.outboundMessageId, input.leaseToken, input.leaseToken).first();
+  if (!current) return { kind: 'lease_lost' };
+
+  const attempts = Number(current.attempts ?? 1);
+  const maxAttempts = Number(current.max_attempts ?? 5);
+  const exhausted = requestedRetryable && attempts >= maxAttempts;
+  const canRetry = requestedRetryable && !exhausted;
+  const deadLetteredAt = input.status === 'FAILED' && !canRetry && deliveryUncertain === 0
+    ? timestamp
+    : null;
+  const nextAttemptAt = canRetry
+    ? new Date(Date.parse(timestamp) + computeRetryDelayMs(attempts)).toISOString()
+    : null;
+
   const messageUpdate = env.DB.prepare(`
     UPDATE outbound_messages
     SET status = ?, delivery_uncertain = ?, retryable = ?,
         provider_message_id = COALESCE(?, provider_message_id),
-        last_error = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?
+        last_error = ?, next_attempt_at = ?, dead_lettered_at = ?,
+        lease_token = NULL, lease_expires_at = NULL, updated_at = ?
     WHERE id = ? AND status = 'PENDING' AND lease_token = ?
       AND EXISTS (
         SELECT 1 FROM outbound_attempts
-        WHERE outbound_message_id = outbound_messages.id
+        WHERE outbound_attempts.outbound_message_id = outbound_messages.id
           AND lease_token = ? AND status = 'CLAIMED'
       )
   `).bind(
     storedStatus,
     deliveryUncertain,
-    retryable,
+    canRetry ? 1 : 0,
     providerMessageId,
     errorMessage,
+    nextAttemptAt,
+    deadLetteredAt,
     timestamp,
     input.outboundMessageId,
     input.leaseToken,
@@ -192,7 +288,7 @@ export async function recordOutboundResult(input, env, timestamp = new Date().to
   `).bind(
     storedStatus,
     deliveryUncertain,
-    retryable,
+    canRetry ? 1 : 0,
     providerMessageId,
     input.errorCode ?? null,
     errorMessage,

@@ -10,13 +10,18 @@ const message = {
   lease_token: 'lease-card-1',
 };
 
-function fakeEnv(card) {
+function fakeEnv(card, leaseToken = message.lease_token) {
   return {
     DB: {
       prepare() {
         return {
           bind() {
-            return { first: async () => card };
+            return {
+              first: async () => ({
+                ...card,
+                lease_token: card.lease_token ?? leaseToken,
+              }),
+            };
           },
         };
       },
@@ -39,14 +44,16 @@ test('composes card content only for an issued order and issued card', async () 
       outbound_message_id: message.id,
       kind: 'CUSTOMER_TEXT',
       message_status: 'PENDING',
+      card_id: 'card-1',
       order_status: 'ISSUED',
       card_status: 'ISSUED',
       username: 'user-1',
       password_ciphertext: ciphertext,
       plan: 'daily',
     }),
-    decryptCardPassword: async (value) => {
+    decryptCardPassword: async (value, _env, options) => {
       assert.equal(value, ciphertext);
+      assert.equal(options.cardId, 'card-1');
       return 'plain-password-only-in-memory';
     },
   });
@@ -80,6 +87,7 @@ test('hides decryption failures behind a stable error', async () => {
       env: fakeEnv({
         outbound_message_id: message.id,
         message_status: 'PENDING',
+        card_id: 'card-1',
         order_status: 'ISSUED',
         card_status: 'ISSUED',
         username: 'user-1',
@@ -160,4 +168,63 @@ test('does not report SENT when the provider accepted but the lease-bound result
   assert.deepEqual(result.recorded, { kind: 'lease_lost' });
   assert.equal(providerCalls, 1);
   assert.equal(recordCalls, 1);
+});
+
+
+test('requires a stable card ID before invoking the decryptor', async () => {
+  let decryptCalled = false;
+  await assert.rejects(
+    composeCardDeliveryContent({
+      message,
+      env: fakeEnv({
+        outbound_message_id: message.id,
+        kind: 'CUSTOMER_TEXT',
+        message_status: 'PENDING',
+        order_status: 'ISSUED',
+        card_status: 'ISSUED',
+        username: 'user-1',
+        password_ciphertext: 'ciphertext',
+      }),
+      decryptCardPassword: async () => { decryptCalled = true; return 'password'; },
+    }),
+    /card_id_required/,
+  );
+  assert.equal(decryptCalled, false);
+});
+
+
+test('ADMIN_NOTIFICATION composer also binds password decryption to the card ID', async () => {
+  const { composeAdminNotificationContent } = await import('../src/card_delivery.js');
+  const adminMessage = {
+    id: 'message-admin-1',
+    kind: 'ADMIN_NOTIFICATION',
+    recipient_provider_user_id: '201111111111',
+    lease_token: 'lease-admin-1',
+  };
+  const content = await composeAdminNotificationContent({
+    message: adminMessage,
+    env: fakeEnv({
+      outbound_message_id: adminMessage.id,
+      message_status: 'PENDING',
+      lease_token: adminMessage.lease_token,
+      order_id: 'order-1',
+      payment_method_claim: 'CASH',
+      order_status: 'ISSUED',
+      card_id: 'card-admin-1',
+      card_status: 'ISSUED',
+      username: 'user-admin',
+      password_ciphertext: 'ciphertext-admin',
+      plan: 'daily',
+      issued_at: '2026-12-26T12:00:00.000Z',
+      category_name: 'يومي',
+      customer_wa_id: '201000000000',
+      customer_delivery_status: 'PENDING',
+    }, adminMessage.lease_token),
+    decryptCardPassword: async (_ciphertext, _env, options) => {
+      assert.equal(options.cardId, 'card-admin-1');
+      return 'admin-password-in-memory';
+    },
+  });
+  assert.match(content.body, /admin-password-in-memory/);
+  assert.equal(content.body.includes('ciphertext-admin'), false);
 });

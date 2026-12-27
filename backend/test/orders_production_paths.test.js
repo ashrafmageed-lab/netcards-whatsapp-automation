@@ -39,12 +39,54 @@ test('production reserveCard preserves idempotency and rejects a second request 
   sqlite.close();
 });
 
+test('production reserveCard selects a random whole card record and keeps its fields linked by card ID', async () => {
+  const { env, sqlite } = createD1Harness({ includeIssuedOrder: false });
+  const expected = new Map();
+  for (const [id, username, ciphertext, plan, createdAt] of [
+    ['card-oldest', 'user-oldest', 'cipher-oldest', 'plan-oldest', '2026-01-01T00:00:00.000Z'],
+    ['card-middle', 'user-middle', 'cipher-middle', 'plan-middle', '2026-01-02T00:00:00.000Z'],
+    ['card-newest', 'user-newest', 'cipher-newest', 'plan-newest', '2026-01-03T00:00:00.000Z'],
+  ]) {
+    expected.set(id, { id, username, password_ciphertext: ciphertext, plan });
+    sqlite.prepare(`
+      INSERT INTO cards(id, category_id, username, password_ciphertext, plan, status, created_at, updated_at)
+      VALUES (?, 'daily', ?, ?, ?, 'AVAILABLE', ?, ?)
+    `).run(id, username, ciphertext, plan, createdAt, createdAt);
+  }
+
+  const preparedSql = [];
+  const originalPrepare = env.DB.prepare.bind(env.DB);
+  env.DB.prepare = (sql) => {
+    preparedSql.push(sql);
+    return originalPrepare(sql);
+  };
+
+  const reserved = await reserveCard(reservation, env, '2026-04-01T00:00:00.000Z');
+  assert.equal(reserved.kind, 'created');
+  assert.equal(preparedSql.some((sql) => /ORDER BY RANDOM\(\)/i.test(sql)), true);
+
+  const selectedRecord = sqlite.prepare(
+    'SELECT id, username, password_ciphertext, plan FROM cards WHERE id = ?',
+  ).get(reserved.order.card_id);
+  assert.deepEqual({ ...selectedRecord }, expected.get(reserved.order.card_id));
+  assert.equal(sqlite.prepare(
+    'SELECT card_id FROM orders WHERE id = ?',
+  ).get(reserved.order.id).card_id, selectedRecord.id);
+  sqlite.close();
+});
+
 test('production confirmOrder issues the reserved card and enqueues exactly one text and image message', async () => {
   const { env, sqlite } = createD1Harness({ includeIssuedOrder: false });
   seedAvailableCard(sqlite);
 
   const reserved = await reserveCard(reservation, env, '2026-04-01T00:00:00.000Z');
   assert.equal(reserved.kind, 'created');
+  sqlite.prepare(`
+    INSERT INTO conversation_sessions(
+      customer_id, state, selected_category_id, payment_method_claim, expires_at, updated_at, revision, last_event_id
+    ) VALUES ('customer-1', 'CONFIRM', 'daily', 'CASH', '2026-04-01T01:00:00.000Z',
+      '2026-04-01T00:00:00.000Z', 4, 'event-before-confirm')
+  `).run();
 
   const confirmed = await confirmOrder(
     { orderId: reserved.order.id },
@@ -54,6 +96,10 @@ test('production confirmOrder issues the reserved card and enqueues exactly one 
   assert.equal(confirmed.kind, 'confirmed');
   assert.equal(sqlite.prepare('SELECT status FROM orders WHERE id = ?').get(reserved.order.id).status, 'ISSUED');
   assert.equal(sqlite.prepare('SELECT status FROM cards WHERE id = ?').get(reserved.order.card_id).status, 'ISSUED');
+  const completedSession = sqlite.prepare(
+    'SELECT state, revision, last_event_id FROM conversation_sessions WHERE customer_id = ?',
+  ).get('customer-1');
+  assert.deepEqual({ ...completedSession }, { state: 'COMPLETED', revision: 5, last_event_id: null });
 
   const repeated = await confirmOrder(
     { orderId: reserved.order.id },

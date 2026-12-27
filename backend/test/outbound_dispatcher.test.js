@@ -17,6 +17,17 @@ test('builds provider input without storing card credentials', () => {
   });
 
   assert.deepEqual(buildProviderInput({
+    kind: 'CUSTOMER_TEXT',
+    recipient_provider_user_id: '201000000000',
+    body: 'رد المحادثة المحفوظ',
+  }), {
+    kind: 'text',
+    recipient: '201000000000',
+    body: 'رد المحادثة المحفوظ',
+    previewUrl: false,
+  });
+
+  assert.deepEqual(buildProviderInput({
     kind: 'CUSTOMER_IMAGE',
     recipient_provider_user_id: '201000000000',
   }, { id: 'media-123', caption: 'الكارت' }), {
@@ -77,7 +88,12 @@ test('records FAILED when the provider client throws', async () => {
     content: { id: 'media-2' },
     client: {
       sendText: async () => {},
-      sendImage: async () => { throw Object.assign(new Error('Rate limit reached'), { status: 429, providerCode: 4 }); },
+      sendImage: async () => { throw Object.assign(new Error('Rate limit reached'), {
+          status: 429,
+          providerCode: 4,
+          retryable: true,
+          outcomeUnknown: false,
+        }); },
     },
     claim: async () => ({ kind: 'claimed', message: {
       id: 'message-2',
