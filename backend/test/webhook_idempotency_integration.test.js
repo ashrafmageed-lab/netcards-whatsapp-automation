@@ -60,7 +60,9 @@ async function readJson(response) {
 }
 
 function createWebhookHarness() {
-  return createD1Harness({ includeIssuedOrder: false, includeCustomer: false });
+  const harness = createD1Harness({ includeIssuedOrder: false, includeCustomer: false });
+  harness.env.APP_ENV = 'development';
+  return harness;
 }
 
 test('only one of two concurrent deliveries of a new event is processed', async () => {

@@ -50,7 +50,7 @@ export async function reserveCard(input, env, timestamp = new Date().toISOString
     WHERE id = (
       SELECT id FROM cards
       WHERE category_id = ? AND status = 'AVAILABLE'
-      ORDER BY created_at ASC, id ASC
+      ORDER BY RANDOM()
       LIMIT 1
     )
     AND status = 'AVAILABLE'

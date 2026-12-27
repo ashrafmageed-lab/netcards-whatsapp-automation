@@ -215,14 +215,14 @@ test('production result recording leaves both records unchanged when the attempt
 });
 
 
-test('schema v5 adds bounded retry metadata without changing existing outbound safety fields', async () => {
+test('schema v6 retains bounded retry metadata and adds atomic conversation outbox metadata', async () => {
   const { env, sqlite } = createD1Harness();
   const timestamp = '2026-04-01T00:00:00.000Z';
 
   const version = sqlite.prepare(
     "SELECT value FROM schema_metadata WHERE key = 'schema_version'",
   ).get();
-  assert.equal(version.value, '5');
+  assert.equal(version.value, '6');
 
   sqlite.prepare(`
     INSERT INTO outbound_messages(

@@ -10,13 +10,18 @@ const message = {
   lease_token: 'lease-card-1',
 };
 
-function fakeEnv(card) {
+function fakeEnv(card, leaseToken = message.lease_token) {
   return {
     DB: {
       prepare() {
         return {
           bind() {
-            return { first: async () => card };
+            return {
+              first: async () => ({
+                ...card,
+                lease_token: card.lease_token ?? leaseToken,
+              }),
+            };
           },
         };
       },
@@ -214,7 +219,7 @@ test('ADMIN_NOTIFICATION composer also binds password decryption to the card ID'
       category_name: 'يومي',
       customer_wa_id: '201000000000',
       customer_delivery_status: 'PENDING',
-    }),
+    }, adminMessage.lease_token),
     decryptCardPassword: async (_ciphertext, _env, options) => {
       assert.equal(options.cardId, 'card-admin-1');
       return 'admin-password-in-memory';

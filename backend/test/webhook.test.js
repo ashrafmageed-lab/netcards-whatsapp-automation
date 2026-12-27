@@ -41,7 +41,7 @@ test('Meta signature validation accepts a valid signature and rejects a bad one'
 });
 
 test('health endpoint is public and reports phase six operations dashboard mode', async () => {
-  const response = await worker.fetch(new Request('https://example.test/health'), {});
+  const response = await worker.fetch(new Request('https://example.test/health'), { APP_ENV: 'development' });
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), {
     ok: true,
@@ -51,7 +51,7 @@ test('health endpoint is public and reports phase six operations dashboard mode'
 });
 
 test('admin endpoints require a bearer secret and unknown routes return 404', async () => {
-  const env = { ADMIN_API_SECRET: 'admin-secret' };
+  const env = { APP_ENV: 'development', ADMIN_API_SECRET: 'admin-secret' };
   const unauthorizedResponse = await worker.fetch(
     new Request('https://example.test/api/admin/inventory'),
     env,
@@ -124,6 +124,7 @@ test('WhatsApp verification endpoint returns the challenge for a valid token', a
   url.searchParams.set('hub.verify_token', 'verify-secret');
   url.searchParams.set('hub.challenge', 'challenge-123');
   const response = await worker.fetch(new Request(url), {
+    APP_ENV: 'development',
     WHATSAPP_VERIFY_TOKEN: 'verify-secret',
   });
   assert.equal(response.status, 200);

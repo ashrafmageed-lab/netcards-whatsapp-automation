@@ -14,8 +14,8 @@ const baseSecrets = {
   WHATSAPP_ACCESS_TOKEN: 'access-token-test',
 };
 
-test('development defaults to disabled sending and allows unsigned local webhooks', () => {
-  const config = loadRuntimeConfig({ ALLOW_UNSIGNED_WEBHOOKS: 'true' });
+test('explicit development config defaults to disabled sending and allows unsigned local webhooks', () => {
+  const config = loadRuntimeConfig({ APP_ENV: 'development', ALLOW_UNSIGNED_WEBHOOKS: 'true' });
   assert.equal(config.environment, 'development');
   assert.equal(config.sendEnabled, false);
   assert.equal(config.allowUnsignedWebhooks, true);
