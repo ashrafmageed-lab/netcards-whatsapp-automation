@@ -659,7 +659,7 @@ export default {
         return verifyWebhook(request, env);
       }
       if (request.method === 'POST' && url.pathname === '/webhooks/whatsapp') {
-        return receiveWebhook(request, env);
+        return await receiveWebhook(request, env);
       }
       if (request.method === 'GET' && url.pathname === '/api/admin/categories') {
         return listCategories(request, env);
