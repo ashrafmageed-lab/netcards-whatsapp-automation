@@ -729,6 +729,7 @@ test('admin conversation recovery refuses when a later committed message exists 
 });
 
 
+
 test('WhatsApp automatic issuance randomly selects one whole available card record atomically', async () => {
   const { env, sqlite } = createWebhookHarness();
   const eventId = 'message:wamid.auto-issue-random';
@@ -736,24 +737,8 @@ test('WhatsApp automatic issuance randomly selects one whole available card reco
   const timestamp = '2026-12-27T09:00:00.000Z';
   const expected = new Map();
 
-  sqlite.prepare(\`
-    INSERT INTO conversation_sessions(
-      customer_id, state, selected_category_id, payment_method_claim,
-      expires_at, updated_at, revision, last_event_id
-    ) VALUES (
-      'customer-1', 'PAYMENT_METHOD', 'daily', NULL,
-      '2026-12-27T10:00:00.000Z', ?, 4, 'message:previous-category-selection'
-    )
-  \`).run(timestamp);
-
-  sqlite.prepare(\`
-    INSERT INTO message_events(
-      provider_event_id, payload_hash, event_type, payload_json, status,
-      first_seen_at, last_seen_at, processing_token, processing_lease_expires_at,
-      processing_attempts, conversation_required
-    ) VALUES (?, 'hash-auto-issue-random', 'message.text', '{}', 'PROCESSING',
-      ?, ?, ?, '2026-12-27T09:02:00.000Z', 1, 1)
-  \`).run(eventId, timestamp, timestamp, processingToken);
+  sqlite.prepare('INSERT INTO conversation_sessions(customer_id, state, selected_category_id, payment_method_claim, expires_at, updated_at, revision, last_event_id) VALUES (\'customer-1\', \'PAYMENT_METHOD\', \'daily\', NULL, \'2026-12-27T10:00:00.000Z\', ?, 4, \'message:previous-category-selection\')').run(timestamp);
+  sqlite.prepare('INSERT INTO message_events(provider_event_id, payload_hash, event_type, payload_json, status, first_seen_at, last_seen_at, processing_token, processing_lease_expires_at, processing_attempts, conversation_required) VALUES (?, \'hash-auto-issue-random\', \'message.text\', \'{}\', \'PROCESSING\', ?, ?, ?, \'2026-12-27T09:02:00.000Z\', 1, 1)').run(eventId, timestamp, timestamp, processingToken);
 
   for (const [id, username, ciphertext, plan, createdAt] of [
     ['card-auto-oldest', 'user-auto-oldest', 'cipher-auto-oldest', 'plan-auto-oldest', '2026-01-01T00:00:00.000Z'],
@@ -761,12 +746,7 @@ test('WhatsApp automatic issuance randomly selects one whole available card reco
     ['card-auto-newest', 'user-auto-newest', 'cipher-auto-newest', 'plan-auto-newest', '2026-01-03T00:00:00.000Z'],
   ]) {
     expected.set(id, { id, username, password_ciphertext: ciphertext, plan });
-    sqlite.prepare(\`
-      INSERT INTO cards(
-        id, category_id, username, password_ciphertext, plan,
-        status, created_at, updated_at
-      ) VALUES (?, 'daily', ?, ?, ?, 'AVAILABLE', ?, ?)
-    \`).run(id, username, ciphertext, plan, createdAt, createdAt);
+    sqlite.prepare('INSERT INTO cards(id, category_id, username, password_ciphertext, plan, status, created_at, updated_at) VALUES (?, \'daily\', ?, ?, ?, \'AVAILABLE\', ?, ?)').run(id, username, ciphertext, plan, createdAt, createdAt);
   }
 
   const preparedSql = [];
@@ -788,24 +768,18 @@ test('WhatsApp automatic issuance randomly selects one whole available card reco
   assert.equal(result.kind, 'committed');
   assert.equal(result.conversation.issuance, 'issued');
   assert.equal(result.conversation.state, 'COMPLETED');
-  assert.equal(preparedSql.some((sql) => /ORDER BY RANDOM\\(\\)/i.test(sql)), true);
+  assert.equal(preparedSql.some((sql) => /ORDER BY RANDOM\(\)/i.test(sql)), true);
   assert.equal(
-    preparedSql.some((sql) => /ORDER BY cards\\.created_at ASC, cards\\.id ASC/i.test(sql)),
+    preparedSql.some((sql) => /ORDER BY cards\.created_at ASC, cards\.id ASC/i.test(sql)),
     false,
   );
 
-  const order = sqlite.prepare(\`
-    SELECT id, card_id, status, payment_method_claim
-    FROM orders WHERE idempotency_key = ?
-  \`).get(\`wa-event:\${eventId}\`);
+  const order = sqlite.prepare('SELECT id, card_id, status, payment_method_claim FROM orders WHERE idempotency_key = ?').get('wa-event:' + eventId);
   assert.ok(order);
   assert.equal(order.status, 'ISSUED');
   assert.equal(order.payment_method_claim, 'CASH');
 
-  const selectedRecord = sqlite.prepare(\`
-    SELECT id, username, password_ciphertext, plan, status, order_id
-    FROM cards WHERE id = ?
-  \`).get(order.card_id);
+  const selectedRecord = sqlite.prepare('SELECT id, username, password_ciphertext, plan, status, order_id FROM cards WHERE id = ?').get(order.card_id);
   assert.deepEqual({
     id: selectedRecord.id,
     username: selectedRecord.username,
