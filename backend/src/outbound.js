@@ -70,6 +70,65 @@ export async function enqueueOutboundMessages(orderId, env, timestamp = new Date
   return { queued: Math.min(queued, 2) };
 }
 
+export async function listDueOutboundTextMessageIds(
+  env,
+  timestamp = new Date().toISOString(),
+  limit = 10,
+  includeCardMessages = false,
+) {
+  const timestampMs = Date.parse(timestamp);
+  if (!Number.isFinite(timestampMs)) throw new Error('outbound_dispatch_timestamp_invalid');
+  const boundedLimit = Number.isInteger(limit) ? Math.max(1, Math.min(limit, 50)) : 10;
+  const serviceWindowStart = new Date(timestampMs - 24 * 60 * 60 * 1000).toISOString();
+  const result = await env.DB.prepare(`
+    SELECT m.id
+    FROM outbound_messages m
+    JOIN customers c ON c.provider_user_id = m.recipient_provider_user_id
+    WHERE m.kind = 'CUSTOMER_TEXT'
+      AND (m.order_id IS NULL OR ? = 1)
+      AND c.last_seen_at IS NOT NULL AND c.last_seen_at >= ?
+      AND m.delivery_uncertain = 0
+      AND m.dead_lettered_at IS NULL
+      AND m.attempts < m.max_attempts
+      AND (m.status = 'PENDING' OR (m.status = 'FAILED' AND m.retryable = 1))
+      AND (m.next_attempt_at IS NULL OR m.next_attempt_at <= ?)
+      AND (m.lease_expires_at IS NULL OR m.lease_expires_at <= ?)
+      AND (
+        m.order_id IS NULL
+        OR NOT EXISTS (
+          SELECT 1
+          FROM orders linked_order
+          JOIN message_events linked_event
+            ON linked_order.idempotency_key = 'wa-event:' || linked_event.provider_event_id
+          WHERE linked_order.id = m.order_id
+        )
+        OR EXISTS (
+          SELECT 1
+          FROM orders linked_order
+          JOIN message_events linked_event
+            ON linked_order.idempotency_key = 'wa-event:' || linked_event.provider_event_id
+          JOIN outbound_messages customer_reply
+            ON customer_reply.source_event_id = linked_event.provider_event_id
+            AND customer_reply.order_id IS NULL
+            AND customer_reply.kind = 'CUSTOMER_TEXT'
+          WHERE linked_order.id = m.order_id
+            AND customer_reply.status IN ('SENT', 'DELIVERED', 'READ')
+        )
+      )
+    ORDER BY m.created_at ASC,
+      CASE WHEN m.order_id IS NULL THEN 0 ELSE 1 END ASC,
+      m.id ASC
+    LIMIT ?
+  `).bind(
+    includeCardMessages ? 1 : 0,
+    serviceWindowStart,
+    timestamp,
+    timestamp,
+    boundedLimit,
+  ).all();
+  return (result?.results ?? []).map((row) => row.id);
+}
+
 export async function claimOutboundMessage(input, env, timestamp = new Date().toISOString()) {
   const validation = validateOutboundMessageInput(input);
   if (!validation.ok) return { kind: 'invalid', error: validation.error };
