@@ -340,6 +340,124 @@ async function operationsWebhookEvents(request, env) {
 }
 
 
+
+async function recoverFailedConversationEvent(request, env) {
+  if (!requireAdmin(request, env)) return unauthorized();
+
+  let input;
+  try {
+    input = await request.json();
+  } catch {
+    return json({ error: 'invalid_json' }, 400);
+  }
+  const providerEventId = typeof input?.providerEventId === 'string'
+    ? input.providerEventId.trim()
+    : '';
+  if (!providerEventId || providerEventId.length > 512) {
+    return json({ error: 'invalid_provider_event_id' }, 400);
+  }
+
+  const stored = await env.DB.prepare(`
+    SELECT provider_event_id, payload_hash, event_type, payload_json, status,
+      conversation_required, conversation_committed, processing_attempts
+    FROM message_events WHERE provider_event_id = ?
+  `).bind(providerEventId).first();
+  if (!stored) return json({ error: 'event_not_found' }, 404);
+  if (stored.status !== 'FAILED' || stored.event_type !== 'message.text'
+      || Number(stored.conversation_required) !== 1
+      || Number(stored.conversation_committed) !== 0) {
+    return json({ error: 'event_not_safely_recoverable' }, 409);
+  }
+  if (Number(stored.processing_attempts) >= 5) {
+    return json({ error: 'recovery_attempt_limit_reached' }, 409);
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(stored.payload_json);
+  } catch {
+    return json({ error: 'stored_event_payload_invalid' }, 409);
+  }
+  const events = await normalizeWebhookEvents(payload);
+  const event = events.find((candidate) => candidate.providerEventId === providerEventId);
+  if (!event || event.eventType !== 'message.text' || !event.providerUserId
+      || event.payloadHash !== stored.payload_hash) {
+    return json({ error: 'conversation_event_identity_mismatch' }, 409);
+  }
+
+  const timestamp = now();
+  const token = `admin_recovery_${crypto.randomUUID()}`;
+  const leaseExpiresAt = new Date(Date.parse(timestamp) + 60_000).toISOString();
+  const claimed = await env.DB.prepare(`
+    UPDATE message_events
+    SET status = 'PROCESSING', processing_token = ?,
+        processing_lease_expires_at = ?, processing_attempts = processing_attempts + 1,
+        last_seen_at = ?
+    WHERE provider_event_id = ? AND status = 'FAILED'
+      AND event_type = 'message.text' AND conversation_required = 1
+      AND conversation_committed = 0 AND processing_attempts < 5
+      AND NOT EXISTS (
+        SELECT 1 FROM orders
+        WHERE idempotency_key = 'wa-event:' || message_events.provider_event_id
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM outbound_messages
+        WHERE source_event_id = message_events.provider_event_id
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM audit_logs
+        WHERE action = 'WEBHOOK_RECEIVED'
+          AND entity_id = message_events.provider_event_id
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM conversation_sessions s
+        JOIN customers c ON c.id = s.customer_id
+        WHERE c.provider_user_id = ?
+          AND (
+            s.last_event_id IS NULL
+            OR NOT EXISTS (
+              SELECT 1 FROM message_events previous_event
+              WHERE previous_event.provider_event_id = s.last_event_id
+                AND previous_event.id < message_events.id
+            )
+          )
+      )
+  `).bind(token, leaseExpiresAt, timestamp, providerEventId, event.providerUserId).run();
+
+  if (Number(claimed?.meta?.changes ?? 0) !== 1) {
+    return json({ error: 'event_recovery_preconditions_failed' }, 409);
+  }
+
+  try {
+    const recovered = await commitConversationEvent(event, env, timestamp, token);
+    if (recovered.kind === 'committed') {
+      return json({
+        ok: true, recovered: true, providerEventId,
+        conversation: recovered.conversation,
+        cardIssued: recovered.conversation?.issuance === 'issued',
+        resent: false,
+      });
+    }
+    if (recovered.kind === 'lease_lost') {
+      return json({ error: 'recovery_lease_lost' }, 409);
+    }
+    await env.DB.prepare(`
+      UPDATE message_events
+      SET status = 'FAILED', processing_token = NULL, processing_lease_expires_at = NULL
+      WHERE provider_event_id = ? AND status = 'PROCESSING' AND processing_token = ?
+    `).bind(providerEventId, token).run();
+    return json({ error: 'conversation_recovery_deferred' }, 503);
+  } catch {
+    await env.DB.prepare(`
+      UPDATE message_events
+      SET status = 'FAILED', processing_token = NULL, processing_lease_expires_at = NULL
+      WHERE provider_event_id = ? AND status = 'PROCESSING' AND processing_token = ?
+    `).bind(providerEventId, token).run();
+    return json({ error: 'conversation_recovery_failed' }, 503);
+  }
+}
+
 async function reconcileQuarantinedDeliveryStatus(request, env) {
   if (!requireAdmin(request, env)) return unauthorized();
 
@@ -564,6 +682,9 @@ export default {
       }
       if (request.method === 'GET' && url.pathname === '/api/admin/webhooks/events') {
         return operationsWebhookEvents(request, env);
+      }
+      if (request.method === 'POST' && url.pathname === '/api/admin/webhooks/events/recover-conversation') {
+        return recoverFailedConversationEvent(request, env);
       }
       if (request.method === 'POST' && url.pathname === '/api/admin/webhooks/delivery-status/reconcile') {
         return reconcileQuarantinedDeliveryStatus(request, env);
