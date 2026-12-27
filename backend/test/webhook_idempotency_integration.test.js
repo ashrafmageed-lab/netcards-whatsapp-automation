@@ -737,7 +737,7 @@ test('WhatsApp automatic issuance randomly selects one whole available card reco
   const timestamp = '2026-12-27T09:00:00.000Z';
   const expected = new Map();
 
-  sqlite.prepare('INSERT INTO conversation_sessions(customer_id, state, selected_category_id, payment_method_claim, expires_at, updated_at, revision, last_event_id) VALUES (\'customer-1\', \'PAYMENT_METHOD\', \'daily\', NULL, \'2026-12-27T10:00:00.000Z\', ?, 4, \'message:previous-category-selection\')').run(timestamp);
+  sqlite.prepare('INSERT INTO conversation_sessions(customer_id, state, selected_category_id, payment_method_claim, expires_at, updated_at, revision, last_event_id) VALUES (\'customer-1\', \'PAYMENT_METHOD\', \'daily\', NULL, \'2026-12-27T10:00:00.000Z\', ?, 4, NULL)').run(timestamp);
   sqlite.prepare('INSERT INTO message_events(provider_event_id, payload_hash, event_type, payload_json, status, first_seen_at, last_seen_at, processing_token, processing_lease_expires_at, processing_attempts, conversation_required) VALUES (?, \'hash-auto-issue-random\', \'message.text\', \'{}\', \'PROCESSING\', ?, ?, ?, \'2026-12-27T09:02:00.000Z\', 1, 1)').run(eventId, timestamp, timestamp, processingToken);
 
   for (const [id, username, ciphertext, plan, createdAt] of [
