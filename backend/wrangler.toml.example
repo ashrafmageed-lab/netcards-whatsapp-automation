@@ -3,10 +3,17 @@ main = "src/index.js"
 compatibility_date = "2026-12-20"
 
 [vars]
+# Outbound is deliberately fail-closed. Owner approval is required before changing either flag.
+WHATSAPP_SEND_ENABLED = "false"
+OUTBOUND_DISPATCH_ENABLED = "false"
 # Never put real secrets here. Configure secrets with Wrangler or the deployment provider.
 # ADMIN_API_SECRET = "set-as-secret"
 # WHATSAPP_VERIFY_TOKEN = "set-as-secret"
 # WHATSAPP_APP_SECRET = "set-as-secret"
+
+# Cron remains intentionally disabled until the owner approves staging activation.
+# [triggers]
+# crons = ["* * * * *"]
 
 [[d1_databases]]
 binding = "DB"
