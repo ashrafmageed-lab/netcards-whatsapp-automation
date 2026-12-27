@@ -658,3 +658,65 @@ test('admin conversation recovery refuses an event older than the current sessio
   ).get(eventId).count, 0);
   sqlite.close();
 });
+
+
+test('admin conversation recovery refuses when a later committed message exists even if the session pointer did not advance', async () => {
+  const { env, sqlite } = createWebhookHarness();
+  env.ADMIN_API_SECRET = 'test-admin-secret';
+  const providerUserId = '201000000088';
+  const eventId = 'message:wamid.recovery-between';
+  const payload = structuredClone(incomingMessage);
+  payload.entry[0].changes[0].value.messages[0].id = 'wamid.recovery-between';
+
+  sqlite.prepare(`
+    INSERT INTO message_events(
+      provider_event_id, payload_hash, event_type, payload_json, status,
+      first_seen_at, last_seen_at, conversation_required, conversation_committed,
+      conversation_customer_id
+    ) VALUES ('message:prior-event', 'prior-hash', 'message.text', '{}', 'PROCESSED',
+      ?, ?, 1, 1, 'customer-ordered')
+  `).run('2026-12-27T00:00:00.000Z', '2026-12-27T00:00:00.000Z');
+  sqlite.prepare(`
+    INSERT INTO message_events(
+      provider_event_id, payload_hash, event_type, payload_json, status,
+      first_seen_at, last_seen_at, processing_attempts, conversation_required, conversation_committed
+    ) VALUES (?, ?, 'message.text', ?, 'FAILED', ?, ?, 1, 1, 0)
+  `).run(eventId, payloadHash(payload), JSON.stringify(payload), '2026-12-27T00:01:00.000Z', '2026-12-27T00:01:00.000Z');
+  sqlite.prepare(`
+    INSERT INTO message_events(
+      provider_event_id, payload_hash, event_type, payload_json, status,
+      first_seen_at, last_seen_at, conversation_required, conversation_committed,
+      conversation_customer_id
+    ) VALUES ('message:later-committed', 'later-hash', 'message.text', '{}', 'PROCESSED',
+      ?, ?, 1, 1, 'customer-ordered')
+  `).run('2026-12-27T00:02:00.000Z', '2026-12-27T00:02:00.000Z');
+  sqlite.prepare(`
+    INSERT INTO customers(id, provider_user_id, created_at, updated_at)
+    VALUES ('customer-ordered', ?, ?, ?)
+  `).run(providerUserId, '2026-12-27T00:00:00.000Z', '2026-12-27T00:00:00.000Z');
+  sqlite.prepare(`
+    INSERT INTO conversation_sessions(
+      customer_id, state, expires_at, updated_at, revision, last_event_id
+    ) VALUES ('customer-ordered', 'SELECT_CATEGORY', ?, ?, 1, 'message:prior-event')
+  `).run('2026-12-27T01:00:00.000Z', '2026-12-27T00:00:00.000Z');
+
+  const response = await worker.fetch(new Request(
+    'https://example.test/api/admin/webhooks/events/recover-conversation',
+    {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer test-admin-secret',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ providerEventId: eventId }),
+    },
+  ), env);
+  assert.equal(response.status, 409);
+  assert.equal(sqlite.prepare(
+    'SELECT status FROM message_events WHERE provider_event_id = ?',
+  ).get(eventId).status, 'FAILED');
+  assert.equal(sqlite.prepare(
+    'SELECT COUNT(*) AS count FROM outbound_messages WHERE source_event_id = ?',
+  ).get(eventId).count, 0);
+  sqlite.close();
+});
