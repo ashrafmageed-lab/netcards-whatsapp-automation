@@ -235,7 +235,7 @@ export async function commitConversationEvent(event, env, timestamp, token) {
             FROM cards JOIN categories ON categories.id = cards.category_id
             WHERE cards.category_id = ? AND cards.status = 'AVAILABLE'
               AND categories.active = 1
-            ORDER BY cards.created_at ASC, cards.id ASC
+            ORDER BY RANDOM()
             LIMIT 1
           )
           AND status = 'AVAILABLE'
