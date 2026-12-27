@@ -84,8 +84,9 @@ def result(conn, message_id, token, status, timestamp, error_code=None, uncertai
     return message_changed, attempt_changed
 
 
-with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
-    conn = sqlite3.connect(db_file.name)
+with tempfile.TemporaryDirectory() as temp_dir:
+    path = Path(temp_dir) / 'test.sqlite'
+    conn = sqlite3.connect(path)
     for migration in MIGRATIONS:
         conn.executescript(migration.read_text())
 
