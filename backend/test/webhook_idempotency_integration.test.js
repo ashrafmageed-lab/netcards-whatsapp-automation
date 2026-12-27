@@ -737,7 +737,8 @@ test('WhatsApp automatic issuance randomly selects one whole available card reco
   const timestamp = '2026-12-27T09:00:00.000Z';
   const expected = new Map();
 
-  sqlite.prepare('INSERT INTO conversation_sessions(customer_id, state, selected_category_id, payment_method_claim, expires_at, updated_at, revision, last_event_id) VALUES (\'customer-1\', \'PAYMENT_METHOD\', \'daily\', NULL, \'2026-12-27T10:00:00.000Z\', ?, 4, NULL)').run(timestamp);
+  sqlite.prepare(`INSERT INTO message_events(provider_event_id, payload_hash, event_type, payload_json, status, first_seen_at, last_seen_at, conversation_required, conversation_committed, conversation_customer_id) VALUES ('message:previous-category-selection', 'hash-previous-category-selection', 'message.text', '{}', 'PROCESSED', ?, ?, 1, 1, 'customer-1')`).run(timestamp, timestamp);
+  sqlite.prepare(`INSERT INTO conversation_sessions(customer_id, state, selected_category_id, payment_method_claim, expires_at, updated_at, revision, last_event_id) VALUES ('customer-1', 'PAYMENT_METHOD', 'daily', NULL, '2026-12-27T10:00:00.000Z', ?, 4, 'message:previous-category-selection')`).run(timestamp);
   sqlite.prepare('INSERT INTO message_events(provider_event_id, payload_hash, event_type, payload_json, status, first_seen_at, last_seen_at, processing_token, processing_lease_expires_at, processing_attempts, conversation_required) VALUES (?, \'hash-auto-issue-random\', \'message.text\', \'{}\', \'PROCESSING\', ?, ?, ?, \'2026-12-27T09:02:00.000Z\', 1, 1)').run(eventId, timestamp, timestamp, processingToken);
 
   for (const [id, username, ciphertext, plan, createdAt] of [
@@ -793,7 +794,10 @@ test('WhatsApp automatic issuance randomly selects one whole available card reco
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM orders').get().count, 1);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM outbound_messages WHERE order_id = ?').get(order.id).count, 2);
   assert.equal(sqlite.prepare('SELECT status FROM message_events WHERE provider_event_id = ?').get(eventId).status, 'PROCESSED');
-  assert.equal(sqlite.prepare('SELECT state FROM conversation_sessions WHERE customer_id = ?').get('customer-1').state, 'COMPLETED');
+  const finalSession = sqlite.prepare('SELECT state, revision, last_event_id FROM conversation_sessions WHERE customer_id = ?').get('customer-1');
+  assert.equal(finalSession.state, 'COMPLETED');
+  assert.equal(finalSession.revision, 5);
+  assert.equal(finalSession.last_event_id, eventId);
 
   sqlite.close();
 });
