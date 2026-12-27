@@ -427,7 +427,9 @@ test('admin webhook event inspection is authenticated, bounded, and redacts raw 
   assert.equal(Object.hasOwn(body.events[0], 'messageText'), false);
 
   const invalidStatus = await worker.fetch(
-    new Request('https://example.test/api/admin/webhooks/events?status=UNKNOWN'),
+    new Request('https://example.test/api/admin/webhooks/events?status=UNKNOWN', {
+      headers: { authorization: 'Bearer test-admin-secret' },
+    }),
     env,
   );
   assert.equal(invalidStatus.status, 400);
