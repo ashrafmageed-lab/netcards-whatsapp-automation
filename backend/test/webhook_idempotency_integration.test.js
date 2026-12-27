@@ -557,3 +557,104 @@ test('admin reconciles a quarantined delivery status only after its outbound tar
   ).get().count, 1);
   sqlite.close();
 });
+
+
+test('admin safely recovers a failed conversation event only when no later conversation side effects exist', async () => {
+  const { env, sqlite } = createWebhookHarness();
+  env.ADMIN_API_SECRET = 'test-admin-secret';
+  const eventId = 'message:wamid.recovery-safe';
+  const payload = structuredClone(incomingMessage);
+  payload.entry[0].changes[0].value.messages[0].id = 'wamid.recovery-safe';
+  const hash = payloadHash(payload);
+  sqlite.prepare(`
+    INSERT INTO message_events(
+      provider_event_id, payload_hash, event_type, payload_json, status,
+      first_seen_at, last_seen_at, processing_attempts, conversation_required, conversation_committed
+    ) VALUES (?, ?, 'message.text', ?, 'FAILED', ?, ?, 1, 1, 0)
+  `).run(eventId, hash, JSON.stringify(payload), '2026-12-27T00:00:00.000Z', '2026-12-27T00:00:00.000Z');
+
+  const request = () => new Request(
+    'https://example.test/api/admin/webhooks/events/recover-conversation',
+    {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer test-admin-secret',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ providerEventId: eventId }),
+    },
+  );
+  const recovered = await worker.fetch(request(), env);
+  const body = await recovered.json();
+  assert.equal(recovered.status, 200);
+  assert.equal(body.recovered, true);
+  assert.equal(body.resent, false);
+  assert.equal(body.cardIssued, false);
+  assert.equal(sqlite.prepare(
+    'SELECT status, conversation_committed, processing_token FROM message_events WHERE provider_event_id = ?',
+  ).get(eventId).status, 'PROCESSED');
+  assert.equal(sqlite.prepare(
+    'SELECT conversation_committed FROM message_events WHERE provider_event_id = ?',
+  ).get(eventId).conversation_committed, 1);
+  assert.equal(sqlite.prepare(
+    'SELECT COUNT(*) AS count FROM outbound_messages WHERE source_event_id = ?',
+  ).get(eventId).count, 1);
+  assert.equal(sqlite.prepare(
+    "SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_RECEIVED' AND entity_id = ?",
+  ).get(eventId).count, 1);
+
+  const repeated = await worker.fetch(request(), env);
+  assert.equal(repeated.status, 409);
+  assert.equal(sqlite.prepare(
+    'SELECT COUNT(*) AS count FROM outbound_messages WHERE source_event_id = ?',
+  ).get(eventId).count, 1);
+  sqlite.close();
+});
+
+test('admin conversation recovery refuses an event older than the current session event', async () => {
+  const { env, sqlite } = createWebhookHarness();
+  env.ADMIN_API_SECRET = 'test-admin-secret';
+  const eventId = 'message:wamid.recovery-stale';
+  const payload = structuredClone(incomingMessage);
+  payload.entry[0].changes[0].value.messages[0].id = 'wamid.recovery-stale';
+  sqlite.prepare(`
+    INSERT INTO message_events(
+      provider_event_id, payload_hash, event_type, payload_json, status,
+      first_seen_at, last_seen_at, processing_attempts, conversation_required, conversation_committed
+    ) VALUES (?, ?, 'message.text', ?, 'FAILED', ?, ?, 1, 1, 0)
+  `).run(eventId, payloadHash(payload), JSON.stringify(payload), '2026-12-27T00:00:00.000Z', '2026-12-27T00:00:00.000Z');
+  sqlite.prepare(`
+    INSERT INTO message_events(
+      provider_event_id, payload_hash, event_type, payload_json, status, first_seen_at, last_seen_at
+    ) VALUES ('message:later-event', 'later-hash', 'message.text', '{}', 'PROCESSED', ?, ?)
+  `).run('2026-12-27T00:01:00.000Z', '2026-12-27T00:01:00.000Z');
+  sqlite.prepare(`
+    INSERT INTO customers(id, provider_user_id, created_at, updated_at)
+    VALUES ('customer-later', '201000000000', ?, ?)
+  `).run('2026-12-27T00:01:00.000Z', '2026-12-27T00:01:00.000Z');
+  sqlite.prepare(`
+    INSERT INTO conversation_sessions(
+      customer_id, state, expires_at, updated_at, revision, last_event_id
+    ) VALUES ('customer-later', 'SELECT_CATEGORY', ?, ?, 1, 'message:later-event')
+  `).run('2026-12-27T01:00:00.000Z', '2026-12-27T00:01:00.000Z');
+
+  const response = await worker.fetch(new Request(
+    'https://example.test/api/admin/webhooks/events/recover-conversation',
+    {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer test-admin-secret',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ providerEventId: eventId }),
+    },
+  ), env);
+  assert.equal(response.status, 409);
+  assert.equal(sqlite.prepare(
+    'SELECT status FROM message_events WHERE provider_event_id = ?',
+  ).get(eventId).status, 'FAILED');
+  assert.equal(sqlite.prepare(
+    'SELECT COUNT(*) AS count FROM outbound_messages WHERE source_event_id = ?',
+  ).get(eventId).count, 0);
+  sqlite.close();
+});
