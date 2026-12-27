@@ -472,3 +472,88 @@ test('unmatched delivery status is quarantined instead of marked processed', asy
   ).get().count, 1);
   sqlite.close();
 });
+
+
+test('admin reconciles a quarantined delivery status only after its outbound target exists', async () => {
+  const { env, sqlite } = createWebhookHarness();
+  enableUnsignedTestMode(env);
+  env.ADMIN_API_SECRET = 'test-admin-secret';
+  const payload = {
+    object: 'whatsapp_business_account',
+    entry: [{
+      id: 'entry-reconcile',
+      changes: [{
+        field: 'messages',
+        value: {
+          statuses: [{
+            id: 'wamid.reconcile-later',
+            status: 'delivered',
+            timestamp: '1790000000',
+            recipient_id: '201000000000',
+          }],
+        },
+      }],
+    }],
+  };
+
+  const quarantined = await worker.fetch(webhookRequest(payload), env);
+  assert.equal(quarantined.status, 500);
+  assert.equal(sqlite.prepare(
+    "SELECT status FROM message_events WHERE provider_event_id = ?",
+  ).get('status:wamid.reconcile-later:delivered').status, 'FAILED');
+
+  const beforeTarget = await worker.fetch(new Request(
+    'https://example.test/api/admin/webhooks/delivery-status/reconcile',
+    {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer test-admin-secret',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ providerEventId: 'status:wamid.reconcile-later:delivered' }),
+    },
+  ), env);
+  assert.equal(beforeTarget.status, 409);
+
+  sqlite.prepare(`
+    INSERT INTO outbound_messages(
+      id, recipient_provider_user_id, kind, provider_message_id, status, created_at, updated_at
+    ) VALUES (?, ?, 'CUSTOMER_TEXT', ?, 'SENT', ?, ?)
+  `).run(
+    'outbound-reconcile-1', '201000000000', 'wamid.reconcile-later',
+    '2026-12-27T00:00:00.000Z', '2026-12-27T00:00:00.000Z',
+  );
+
+  const reconcileRequest = () => new Request(
+    'https://example.test/api/admin/webhooks/delivery-status/reconcile',
+    {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer test-admin-secret',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ providerEventId: 'status:wamid.reconcile-later:delivered' }),
+    },
+  );
+  const reconciled = await worker.fetch(reconcileRequest(), env);
+  const body = await reconciled.json();
+  assert.equal(reconciled.status, 200);
+  assert.equal(body.reconciled, true);
+  assert.equal(body.resent, false);
+  assert.equal(sqlite.prepare(
+    'SELECT status FROM outbound_messages WHERE id = ?',
+  ).get('outbound-reconcile-1').status, 'DELIVERED');
+  assert.equal(sqlite.prepare(
+    'SELECT status FROM message_events WHERE provider_event_id = ?',
+  ).get('status:wamid.reconcile-later:delivered').status, 'PROCESSED');
+  assert.equal(sqlite.prepare(
+    "SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_DELIVERY_STATUS_RECONCILED'",
+  ).get().count, 1);
+
+  const repeated = await worker.fetch(reconcileRequest(), env);
+  assert.equal(repeated.status, 409);
+  assert.equal(sqlite.prepare(
+    "SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_DELIVERY_STATUS_RECONCILED'",
+  ).get().count, 1);
+  sqlite.close();
+});
