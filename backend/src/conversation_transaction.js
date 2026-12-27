@@ -132,7 +132,7 @@ async function planConversation(event, env, timestamp, context) {
       paymentMethodClaim: session.payment_method_claim,
       replyPreview: paymentMenu(), persistSession: false,
     };
-    const category = await env.DB.prepare('SELECT id, name FROM categories WHERE id = ?')
+    const category = await env.DB.prepare('SELECT id, name FROM categories WHERE id = ? AND active = 1')
       .bind(session.selected_category_id).first();
     if (!category) return {
       state: SESSION_STATES.START, selectedCategoryId: null, paymentMethodClaim: null,
@@ -401,7 +401,7 @@ export async function commitConversationEvent(event, env, timestamp, token) {
       const counts = results.map((result) => Number(result?.meta?.changes ?? 0));
       const baseStart = 2 + issuanceStatements.length;
       const baseCounts = [...counts.slice(0, 2), ...counts.slice(baseStart)];
-      const baseCommitted = baseCounts.length === requiredBaseCounts.length
+      const baseCommitted = baseCounts.length === 6
         && baseCounts.every((count) => count === 1);
       if (baseCommitted) {
         if (plan.autoIssue) {
