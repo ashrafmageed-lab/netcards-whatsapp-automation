@@ -727,3 +727,99 @@ test('admin conversation recovery refuses when a later committed message exists 
   ).get(eventId).count, 0);
   sqlite.close();
 });
+
+
+test('WhatsApp automatic issuance randomly selects one whole available card record atomically', async () => {
+  const { env, sqlite } = createWebhookHarness();
+  const eventId = 'message:wamid.auto-issue-random';
+  const processingToken = 'token-auto-issue-random';
+  const timestamp = '2026-12-27T09:00:00.000Z';
+  const expected = new Map();
+
+  sqlite.prepare(\`
+    INSERT INTO conversation_sessions(
+      customer_id, state, selected_category_id, payment_method_claim,
+      expires_at, updated_at, revision, last_event_id
+    ) VALUES (
+      'customer-1', 'PAYMENT_METHOD', 'daily', NULL,
+      '2026-12-27T10:00:00.000Z', ?, 4, 'message:previous-category-selection'
+    )
+  \`).run(timestamp);
+
+  sqlite.prepare(\`
+    INSERT INTO message_events(
+      provider_event_id, payload_hash, event_type, payload_json, status,
+      first_seen_at, last_seen_at, processing_token, processing_lease_expires_at,
+      processing_attempts, conversation_required
+    ) VALUES (?, 'hash-auto-issue-random', 'message.text', '{}', 'PROCESSING',
+      ?, ?, ?, '2026-12-27T09:02:00.000Z', 1, 1)
+  \`).run(eventId, timestamp, timestamp, processingToken);
+
+  for (const [id, username, ciphertext, plan, createdAt] of [
+    ['card-auto-oldest', 'user-auto-oldest', 'cipher-auto-oldest', 'plan-auto-oldest', '2026-01-01T00:00:00.000Z'],
+    ['card-auto-middle', 'user-auto-middle', 'cipher-auto-middle', 'plan-auto-middle', '2026-01-02T00:00:00.000Z'],
+    ['card-auto-newest', 'user-auto-newest', 'cipher-auto-newest', 'plan-auto-newest', '2026-01-03T00:00:00.000Z'],
+  ]) {
+    expected.set(id, { id, username, password_ciphertext: ciphertext, plan });
+    sqlite.prepare(\`
+      INSERT INTO cards(
+        id, category_id, username, password_ciphertext, plan,
+        status, created_at, updated_at
+      ) VALUES (?, 'daily', ?, ?, ?, 'AVAILABLE', ?, ?)
+    \`).run(id, username, ciphertext, plan, createdAt, createdAt);
+  }
+
+  const preparedSql = [];
+  const originalPrepare = env.DB.prepare.bind(env.DB);
+  env.DB.prepare = (sql) => {
+    preparedSql.push(sql);
+    return originalPrepare(sql);
+  };
+
+  const result = await commitConversationEvent({
+    providerEventId: eventId,
+    providerUserId: 'wa-user-1',
+    waId: 'wa-user-1',
+    displayName: 'Auto Issue Test',
+    eventType: 'message.text',
+    messageText: 'كاش',
+  }, env, timestamp, processingToken);
+
+  assert.equal(result.kind, 'committed');
+  assert.equal(result.conversation.issuance, 'issued');
+  assert.equal(result.conversation.state, 'COMPLETED');
+  assert.equal(preparedSql.some((sql) => /ORDER BY RANDOM\\(\\)/i.test(sql)), true);
+  assert.equal(
+    preparedSql.some((sql) => /ORDER BY cards\\.created_at ASC, cards\\.id ASC/i.test(sql)),
+    false,
+  );
+
+  const order = sqlite.prepare(\`
+    SELECT id, card_id, status, payment_method_claim
+    FROM orders WHERE idempotency_key = ?
+  \`).get(\`wa-event:\${eventId}\`);
+  assert.ok(order);
+  assert.equal(order.status, 'ISSUED');
+  assert.equal(order.payment_method_claim, 'CASH');
+
+  const selectedRecord = sqlite.prepare(\`
+    SELECT id, username, password_ciphertext, plan, status, order_id
+    FROM cards WHERE id = ?
+  \`).get(order.card_id);
+  assert.deepEqual({
+    id: selectedRecord.id,
+    username: selectedRecord.username,
+    password_ciphertext: selectedRecord.password_ciphertext,
+    plan: selectedRecord.plan,
+  }, expected.get(order.card_id));
+  assert.equal(selectedRecord.status, 'ISSUED');
+  assert.equal(selectedRecord.order_id, order.id);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM cards WHERE status = 'ISSUED'").get().count, 1);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM cards WHERE status = 'AVAILABLE'").get().count, 2);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM orders').get().count, 1);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM outbound_messages WHERE order_id = ?').get(order.id).count, 2);
+  assert.equal(sqlite.prepare('SELECT status FROM message_events WHERE provider_event_id = ?').get(eventId).status, 'PROCESSED');
+  assert.equal(sqlite.prepare('SELECT state FROM conversation_sessions WHERE customer_id = ?').get('customer-1').state, 'COMPLETED');
+
+  sqlite.close();
+});
