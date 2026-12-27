@@ -20,22 +20,22 @@ export function createD1Harness({ includeIssuedOrder = true, includeCustomer = t
 
   const DB = {
     prepare(sql) {
-      return {
-        bind(...values) {
-          return {
-            async run() {
-              const result = sqlite.prepare(sql).run(...values);
-              return { meta: { changes: Number(result.changes) } };
-            },
-            async first() {
-              return sqlite.prepare(sql).get(...values) ?? null;
-            },
-            async all() {
-              return { results: sqlite.prepare(sql).all(...values) };
-            },
-          };
+      const createStatement = (values = []) => ({
+        bind(...nextValues) {
+          return createStatement(nextValues);
         },
-      };
+        async run() {
+          const result = sqlite.prepare(sql).run(...values);
+          return { meta: { changes: Number(result.changes) } };
+        },
+        async first() {
+          return sqlite.prepare(sql).get(...values) ?? null;
+        },
+        async all() {
+          return { results: sqlite.prepare(sql).all(...values) };
+        },
+      });
+      return createStatement();
     },
     async batch(statements) {
       sqlite.exec('BEGIN IMMEDIATE');
