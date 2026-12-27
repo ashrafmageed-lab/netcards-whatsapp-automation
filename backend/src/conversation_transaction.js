@@ -356,7 +356,7 @@ export async function commitConversationEvent(event, env, timestamp, token) {
     );
 
     const replyBody = plan.autoIssue
-      ? `CASE WHEN EXISTS (SELECT 1 FROM orders WHERE idempotency_key = '${idempotencyKey.replace(/'/g, "''")}' AND status = 'ISSUED') THEN 'تم صرف الكارت وتجهيزه للإرسال. اختيار وسيلة الدفع إقرار منك وليس إثباتًا لتحصيل المبلغ.' ELSE 'عذرًا، لا يوجد كارت متاح في هذه الفئة الآن. لم يتم إنشاء طلب أو صرف كارت. أرسل وسيلة الدفع مرة أخرى لاحقًا للمحاولة.' END`
+      ? "CASE WHEN EXISTS (SELECT 1 FROM orders WHERE idempotency_key = ? AND status = 'ISSUED') THEN 'تم صرف الكارت وتجهيزه للإرسال. اختيار وسيلة الدفع إقرار منك وليس إثباتًا لتحصيل المبلغ.' ELSE 'عذرًا، لا يوجد كارت متاح في هذه الفئة الآن. لم يتم إنشاء طلب أو صرف كارت. أرسل وسيلة الدفع مرة أخرى لاحقًا للمحاولة.' END"
       : '?';
     const reply = env.DB.prepare(`
       INSERT INTO outbound_messages(
@@ -370,7 +370,7 @@ export async function commitConversationEvent(event, env, timestamp, token) {
         AND e.processing_token = ? AND e.conversation_committed = 1
     `).bind(
       newId('outbound'),
-      ...(plan.autoIssue ? [] : [plan.replyPreview]),
+      ...(plan.autoIssue ? [idempotencyKey] : [plan.replyPreview]),
       timestamp, timestamp, event.providerEventId, event.providerUserId, token,
     );
 
@@ -394,17 +394,13 @@ export async function commitConversationEvent(event, env, timestamp, token) {
     `).bind(timestamp, event.providerEventId, token);
 
     const statements = [customer, sessionWrite, ...issuanceStatements, markReady, reply, audit, complete];
-    const requiredBaseCounts = [1, 1, 1, 1, 1, 1];
-    const expectedOrderCounts = plan.autoIssue
-      ? [1, 1, 1, 1, 1, 0, 0, 0]
-      : [];
 
 
     try {
       const results = await env.DB.batch(statements);
       const counts = results.map((result) => Number(result?.meta?.changes ?? 0));
       const baseStart = 2 + issuanceStatements.length;
-      const baseCounts = counts.slice(baseStart);
+      const baseCounts = [...counts.slice(0, 2), ...counts.slice(baseStart)];
       const baseCommitted = baseCounts.length === requiredBaseCounts.length
         && baseCounts.every((count) => count === 1);
       if (baseCommitted) {
