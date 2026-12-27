@@ -522,7 +522,7 @@ async function reconcileQuarantinedDeliveryStatus(request, env) {
       SET status = CASE
           WHEN ? = 'READ' THEN 'READ'
           WHEN ? = 'DELIVERED' AND status <> 'READ' THEN 'DELIVERED'
-          WHEN ? = 'SENT' AND status NOT IN ('DELIVERED', 'READ') THEN 'SENT'
+          WHEN ? = 'SENT' AND status NOT IN ('FAILED', 'DELIVERED', 'READ') THEN 'SENT'
           WHEN ? = 'FAILED' AND status NOT IN ('DELIVERED', 'READ') THEN 'FAILED'
           ELSE status
         END,
