@@ -394,3 +394,38 @@ test('stale Webhook worker token cannot commit any conversation side effects', a
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM audit_logs').get().count, 0);
   sqlite.close();
 });
+
+test('admin webhook event inspection is authenticated, bounded, and redacts raw payload', async () => {
+  const { env, sqlite } = createWebhookHarness();
+  enableUnsignedTestMode(env);
+  const received = await worker.fetch(webhookRequest(), env);
+  assert.equal(received.status, 200);
+
+  env.ADMIN_API_SECRET = 'test-admin-secret';
+  const unauthorized = await worker.fetch(
+    new Request('https://example.test/api/admin/webhooks/events'),
+    env,
+  );
+  assert.equal(unauthorized.status, 401);
+
+  const response = await worker.fetch(
+    new Request('https://example.test/api/admin/webhooks/events?status=PROCESSED&limit=500'),
+    env,
+  );
+  const body = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(body.limit, 100);
+  assert.equal(body.events.length, 1);
+  assert.equal(body.events[0].status, 'PROCESSED');
+  assert.equal(body.events[0].event_type, 'message.text');
+  assert.equal(typeof body.events[0].payload_hash, 'string');
+  assert.equal(Object.hasOwn(body.events[0], 'payload_json'), false);
+  assert.equal(Object.hasOwn(body.events[0], 'messageText'), false);
+
+  const invalidStatus = await worker.fetch(
+    new Request('https://example.test/api/admin/webhooks/events?status=UNKNOWN'),
+    env,
+  );
+  assert.equal(invalidStatus.status, 400);
+  sqlite.close();
+});
