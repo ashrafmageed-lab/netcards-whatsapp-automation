@@ -4,7 +4,11 @@ import { applyDeliveryStatus } from './delivery_status.js';
 import { sha256Hex, timingSafeEqual, verifyMetaSignature } from './security.js';
 import { assertProductionSafeConfig, loadRuntimeConfig } from './runtime_config.js';
 import { confirmOrder, reserveCard } from './orders.js';
-import { claimOutboundMessage, recordOutboundResult } from './outbound.js';
+import { claimOutboundMessage, listDueOutboundTextMessageIds, recordOutboundResult } from './outbound.js';
+import { dispatchOutboundMessage } from './outbound_dispatcher.js';
+import { createWhatsAppCloudApiClient } from './whatsapp_cloud_api.js';
+import { decryptCardPassword } from './card_cipher.js';
+import { composeCardDeliveryContent } from './card_delivery.js';
 import {
   getOperationsSummary,
   listOperationsAttempts,
@@ -299,7 +303,82 @@ async function operationsAttempts(request, env) {
   }));
 }
 
+const SCHEDULED_DISPATCH_LIMIT = 10;
+
+function hasActiveCardEncryptionKey(env) {
+  const activeKeyId = env.CARD_ENCRYPTION_KEY_ID || 'k1';
+  if (typeof env.CARD_ENCRYPTION_KEY === 'string' && env.CARD_ENCRYPTION_KEY.trim() !== '') {
+    return true;
+  }
+  if (typeof env.CARD_ENCRYPTION_KEYS !== 'string' || env.CARD_ENCRYPTION_KEYS.trim() === '') {
+    return false;
+  }
+  try {
+    const keys = JSON.parse(env.CARD_ENCRYPTION_KEYS);
+    return typeof keys?.[activeKeyId] === 'string' && keys[activeKeyId].trim() !== '';
+  } catch {
+    return false;
+  }
+}
+
+async function runScheduledOutbound(env, timestamp) {
+  if (env.OUTBOUND_DISPATCH_ENABLED !== 'true') {
+    return { kind: 'disabled', reason: 'outbound_dispatch_disabled' };
+  }
+  const runtimeConfig = loadRuntimeConfig(env);
+  assertProductionSafeConfig(runtimeConfig);
+  if (!runtimeConfig.sendEnabled) {
+    return { kind: 'disabled', reason: 'whatsapp_send_disabled' };
+  }
+
+  const client = createWhatsAppCloudApiClient(env);
+  const includeCardMessages = hasActiveCardEncryptionKey(env);
+  const messageIds = await listDueOutboundTextMessageIds(
+    env,
+    timestamp,
+    SCHEDULED_DISPATCH_LIMIT,
+    includeCardMessages,
+  );
+  const summary = { kind: 'completed', selected: messageIds.length, sent: 0, failed: 0, unknown: 0, skipped: 0 };
+
+  for (const outboundMessageId of messageIds) {
+    try {
+      const result = await dispatchOutboundMessage({
+        input: { outboundMessageId },
+        env,
+        client,
+        timestamp,
+        composeContent: ({ message }) => {
+          if (message.order_id) {
+            return composeCardDeliveryContent({ message, env, decryptCardPassword });
+          }
+          return { body: message.body };
+        },
+      });
+      if (result.kind === 'sent') summary.sent += 1;
+      else if (result.kind === 'failed') summary.failed += 1;
+      else if (result.kind === 'unknown') summary.unknown += 1;
+      else summary.skipped += 1;
+    } catch (error) {
+      // Do not include customer/card data or provider payloads in runtime logs.
+      console.error('scheduled_outbound_item_failed', error instanceof Error ? error.message : 'unknown');
+      summary.failed += 1;
+    }
+  }
+  return summary;
+}
+
 export default {
+  async scheduled(controller, env, ctx) {
+    const scheduledTime = Number(controller?.scheduledTime);
+    const timestamp = new Date(Number.isFinite(scheduledTime) ? scheduledTime : Date.now()).toISOString();
+    const work = runScheduledOutbound(env, timestamp);
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(work);
+      return;
+    }
+    return work;
+  },
   async fetch(request, env) {
     const url = new URL(request.url);
     try {
