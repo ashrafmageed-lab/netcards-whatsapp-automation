@@ -81,6 +81,7 @@ test('applies delivery status by provider message id and preserves monotonic gua
   }, env, '2026-12-20T22:10:00.000Z');
   assert.equal(result.kind, 'updated');
   assert.match(env.query, /status NOT IN \('DELIVERED', 'READ'\)/);
+  assert.ok(env.query.includes("WHEN ? = 'SENT' AND status NOT IN ('FAILED', 'DELIVERED', 'READ') THEN 'SENT'"));
   assert.equal(env.bindings.at(-1), 'wamid.outbound-4');
   assert.equal(env.bindings[5], '131026: undeliverable');
 });
