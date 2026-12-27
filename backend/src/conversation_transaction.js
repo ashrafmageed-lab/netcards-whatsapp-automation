@@ -1,5 +1,5 @@
 import {
-  SESSION_STATES, categoryMenu, confirmationMessage, isResetCommand,
+  SESSION_STATES, categoryMenu, isResetCommand,
   isStartCommand, parseCategorySelection, parsePaymentMethod, paymentMenu,
 } from './conversation.js';
 
@@ -140,7 +140,8 @@ async function planConversation(event, env, timestamp, context) {
     };
     return {
       state: SESSION_STATES.CONFIRM, selectedCategoryId: category.id, paymentMethodClaim: paymentMethod,
-      replyPreview: confirmationMessage(category, paymentMethod), persistSession: true,
+      replyPreview: 'تم تسجيل وسيلة الدفع. جارٍ حجز الكارت وصرفه تلقائيًا. اختيار وسيلة الدفع إقرار منك وليس إثباتًا لتحصيل المبلغ.',
+      persistSession: true, autoIssue: true,
     };
   }
   return {
@@ -183,14 +184,14 @@ export async function commitConversationEvent(event, env, timestamp, token) {
         SET state = ?, selected_category_id = ?, payment_method_claim = ?,
             expires_at = ?, updated_at = ?, revision = revision + 1, last_event_id = ?
         WHERE customer_id = (SELECT id FROM customers WHERE provider_user_id = ?)
-          AND revision = ?
+          AND revision = ? AND last_event_id IS ?
           AND EXISTS (
             SELECT 1 FROM message_events
             WHERE provider_event_id = ? AND status = 'PROCESSING' AND processing_token = ?
           )
       `).bind(
         plan.state, plan.selectedCategoryId, plan.paymentMethodClaim, expiresAt(timestamp), timestamp,
-        event.providerEventId, event.providerUserId, context.revision, event.providerEventId, token,
+        event.providerEventId, event.providerUserId, context.revision, context.lastEventId ?? null, event.providerEventId, token,
       );
     } else if (plan.persistSession) {
       sessionWrite = env.DB.prepare(`
@@ -220,6 +221,125 @@ export async function commitConversationEvent(event, env, timestamp, token) {
       `).bind(event.providerUserId, context.revision, context.lastEventId ?? null, event.providerEventId, token);
     }
 
+    const orderId = plan.autoIssue ? newId('order') : null;
+    const idempotencyKey = plan.autoIssue ? `wa-event:${event.providerEventId}` : null;
+    const issuanceStatements = [];
+
+    if (plan.autoIssue) {
+      issuanceStatements.push(
+        env.DB.prepare(`
+          UPDATE cards
+          SET status = 'RESERVED', order_id = ?, updated_at = ?
+          WHERE id = (
+            SELECT cards.id
+            FROM cards JOIN categories ON categories.id = cards.category_id
+            WHERE cards.category_id = ? AND cards.status = 'AVAILABLE'
+              AND categories.active = 1
+            ORDER BY cards.created_at ASC, cards.id ASC
+            LIMIT 1
+          )
+          AND status = 'AVAILABLE'
+          AND EXISTS (
+            SELECT 1 FROM message_events
+            WHERE provider_event_id = ? AND status = 'PROCESSING' AND processing_token = ?
+          )
+          AND EXISTS (
+            SELECT 1 FROM conversation_sessions s
+            JOIN customers c ON c.id = s.customer_id
+            WHERE c.provider_user_id = ? AND s.state = 'CONFIRM'
+              AND s.selected_category_id = ? AND s.payment_method_claim = ?
+              AND s.revision = ? AND s.last_event_id = ?
+          )
+        `).bind(
+          orderId, timestamp, plan.selectedCategoryId, event.providerEventId, token,
+          event.providerUserId, plan.selectedCategoryId, plan.paymentMethodClaim,
+          targetRevision, event.providerEventId,
+        ),
+        env.DB.prepare(`
+          INSERT INTO orders(
+            id, customer_id, category_id, card_id, payment_method_claim,
+            status, idempotency_key, created_at, updated_at
+          )
+          SELECT ?, c.id, ?, cards.id, ?, 'CREATED', ?, ?, ?
+          FROM cards JOIN customers c ON c.provider_user_id = ?
+          WHERE cards.order_id = ? AND cards.status = 'RESERVED'
+            AND EXISTS (
+              SELECT 1 FROM message_events
+              WHERE provider_event_id = ? AND status = 'PROCESSING' AND processing_token = ?
+            )
+        `).bind(
+          orderId, plan.selectedCategoryId, plan.paymentMethodClaim, idempotencyKey,
+          timestamp, timestamp, event.providerUserId, orderId, event.providerEventId, token,
+        ),
+        env.DB.prepare(`
+          UPDATE cards
+          SET status = 'ISSUED', issued_at = ?, updated_at = ?
+          WHERE id = (
+            SELECT card_id FROM orders WHERE id = ? AND status = 'CREATED'
+          )
+            AND status = 'RESERVED' AND order_id = ?
+            AND EXISTS (
+              SELECT 1 FROM message_events
+              WHERE provider_event_id = ? AND status = 'PROCESSING' AND processing_token = ?
+            )
+        `).bind(timestamp, timestamp, orderId, orderId, event.providerEventId, token),
+        env.DB.prepare(`
+          UPDATE orders
+          SET status = 'ISSUED', updated_at = ?
+          WHERE id = ? AND status = 'CREATED'
+            AND EXISTS (
+              SELECT 1 FROM cards
+              WHERE cards.id = orders.card_id AND cards.status = 'ISSUED'
+                AND cards.order_id = orders.id
+            )
+            AND EXISTS (
+              SELECT 1 FROM message_events
+              WHERE provider_event_id = ? AND status = 'PROCESSING' AND processing_token = ?
+            )
+        `).bind(timestamp, orderId, event.providerEventId, token),
+        env.DB.prepare(`
+          UPDATE conversation_sessions
+          SET state = CASE
+            WHEN EXISTS (SELECT 1 FROM orders WHERE id = ? AND status = 'ISSUED')
+              THEN 'COMPLETED'
+            ELSE 'PAYMENT_METHOD'
+          END,
+          updated_at = ?
+          WHERE customer_id = (SELECT id FROM customers WHERE provider_user_id = ?)
+            AND state = 'CONFIRM' AND revision = ? AND last_event_id = ?
+            AND EXISTS (
+              SELECT 1 FROM message_events
+              WHERE provider_event_id = ? AND status = 'PROCESSING' AND processing_token = ?
+            )
+        `).bind(orderId, timestamp, event.providerUserId, targetRevision, event.providerEventId, event.providerEventId, token),
+        env.DB.prepare(`
+          INSERT INTO audit_logs(actor_type, actor_id, action, entity_type, entity_id, details_json, created_at)
+          SELECT 'WHATSAPP', ?, 'ORDER_AUTO_ISSUED', 'ORDER', id,
+            json_object('categoryId', category_id, 'paymentMethodClaim', payment_method_claim, 'status', status),
+            ?
+          FROM orders WHERE id = ? AND status = 'ISSUED'
+        `).bind(event.providerUserId, timestamp, orderId),
+        env.DB.prepare(`
+          INSERT INTO outbound_messages(
+            id, order_id, recipient_provider_user_id, kind,
+            status, attempts, created_at, updated_at
+          )
+          SELECT ?, o.id, c.provider_user_id, 'CUSTOMER_TEXT', 'PENDING', 0, ?, ?
+          FROM orders o JOIN customers c ON c.id = o.customer_id
+          WHERE o.id = ? AND o.status = 'ISSUED'
+        `).bind(newId('outbound'), timestamp, timestamp, orderId),
+        env.DB.prepare(`
+          INSERT INTO outbound_messages(
+            id, order_id, recipient_provider_user_id, kind,
+            status, attempts, created_at, updated_at
+          )
+          SELECT ?, o.id, c.provider_user_id, 'CUSTOMER_IMAGE', 'PENDING', 0, ?, ?
+          FROM orders o JOIN customers c ON c.id = o.customer_id
+          WHERE o.id = ? AND o.status = 'ISSUED'
+        `).bind(newId('outbound'), timestamp, timestamp, orderId),
+      );
+    }
+
     const markReady = env.DB.prepare(`
       UPDATE message_events
       SET conversation_customer_id = (SELECT id FROM customers WHERE provider_user_id = ?),
@@ -230,21 +350,28 @@ export async function commitConversationEvent(event, env, timestamp, token) {
           JOIN customers c ON c.id = s.customer_id
           WHERE c.provider_user_id = ? AND s.revision = ? AND s.last_event_id IS ?
         )
-    `).bind(event.providerUserId, event.providerEventId, token, event.providerUserId, targetRevision, plan.persistSession ? event.providerEventId : (context.lastEventId ?? null));
+    `).bind(
+      event.providerUserId, event.providerEventId, token, event.providerUserId,
+      targetRevision, plan.persistSession ? event.providerEventId : (context.lastEventId ?? null),
+    );
 
+    const replyBody = plan.autoIssue
+      ? `CASE WHEN EXISTS (SELECT 1 FROM orders WHERE idempotency_key = '${idempotencyKey.replace(/'/g, "''")}' AND status = 'ISSUED') THEN 'تم صرف الكارت وتجهيزه للإرسال. اختيار وسيلة الدفع إقرار منك وليس إثباتًا لتحصيل المبلغ.' ELSE 'عذرًا، لا يوجد كارت متاح في هذه الفئة الآن. لم يتم إنشاء طلب أو صرف كارت. أرسل وسيلة الدفع مرة أخرى لاحقًا للمحاولة.' END`
+      : '?';
     const reply = env.DB.prepare(`
       INSERT INTO outbound_messages(
         id, order_id, recipient_provider_user_id, kind, body, source_event_id,
         status, attempts, created_at, updated_at
       )
-      SELECT ?, NULL, c.provider_user_id, 'CUSTOMER_TEXT', ?, e.provider_event_id,
+      SELECT ?, NULL, c.provider_user_id, 'CUSTOMER_TEXT', ${replyBody}, e.provider_event_id,
         'PENDING', 0, ?, ?
       FROM customers c JOIN message_events e ON e.provider_event_id = ?
       WHERE c.provider_user_id = ? AND e.status = 'PROCESSING'
         AND e.processing_token = ? AND e.conversation_committed = 1
     `).bind(
-      newId('outbound'), plan.replyPreview, timestamp, timestamp,
-      event.providerEventId, event.providerUserId, token,
+      newId('outbound'),
+      ...(plan.autoIssue ? [] : [plan.replyPreview]),
+      timestamp, timestamp, event.providerEventId, event.providerUserId, token,
     );
 
     const audit = env.DB.prepare(`
@@ -266,10 +393,50 @@ export async function commitConversationEvent(event, env, timestamp, token) {
       WHERE provider_event_id = ? AND status = 'PROCESSING' AND processing_token = ?
     `).bind(timestamp, event.providerEventId, token);
 
+    const statements = [customer, sessionWrite, ...issuanceStatements, markReady, reply, audit, complete];
+    const requiredBaseCounts = [1, 1, 1, 1, 1, 1];
+    const expectedOrderCounts = plan.autoIssue
+      ? [1, 1, 1, 1, 1, 0, 0, 0]
+      : [];
+
+
     try {
-      const results = await env.DB.batch([customer, sessionWrite, markReady, reply, audit, complete]);
+      const results = await env.DB.batch(statements);
       const counts = results.map((result) => Number(result?.meta?.changes ?? 0));
-      if (counts.every((count) => count === 1)) {
+      const baseStart = 2 + issuanceStatements.length;
+      const baseCounts = counts.slice(baseStart);
+      const baseCommitted = baseCounts.length === requiredBaseCounts.length
+        && baseCounts.every((count) => count === 1);
+      if (baseCommitted) {
+        if (plan.autoIssue) {
+          const [reserved, created, cardIssued, orderIssued, sessionFinalized, orderAudited, textQueued, imageQueued] =
+            counts.slice(2, 10);
+          const noStock = reserved === 0 && created === 0 && cardIssued === 0 && orderIssued === 0
+            && orderAudited === 0 && textQueued === 0 && imageQueued === 0 && sessionFinalized === 1;
+          const issued = reserved === 1 && created === 1 && cardIssued === 1 && orderIssued === 1
+            && sessionFinalized === 1 && orderAudited === 1 && textQueued === 1 && imageQueued === 1;
+          if (noStock) {
+            return {
+              kind: 'committed',
+              conversation: {
+                state: SESSION_STATES.PAYMENT_METHOD,
+                replyPreview: 'لا يوجد كارت متاح حاليًا في هذه الفئة. لم يتم إنشاء طلب أو صرف كارت.',
+                issuance: 'out_of_stock',
+              },
+            };
+          }
+          if (issued) {
+            return {
+              kind: 'committed',
+              conversation: {
+                state: SESSION_STATES.COMPLETED,
+                replyPreview: 'تم صرف الكارت وتجهيزه للإرسال. اختيار وسيلة الدفع إقرار منك وليس إثباتًا لتحصيل المبلغ.',
+                issuance: 'issued',
+              },
+            };
+          }
+          throw new Error('auto_issue_batch_invariant_failed');
+        }
         return { kind: 'committed', conversation: { state: plan.state, replyPreview: plan.replyPreview } };
       }
       const stillOwned = await env.DB.prepare(`
