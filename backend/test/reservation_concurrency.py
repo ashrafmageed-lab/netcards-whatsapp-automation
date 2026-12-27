@@ -71,9 +71,13 @@ with tempfile.TemporaryDirectory() as temp_dir:
     confirm_barrier = threading.Barrier(8)
     confirm_results = []
     confirm_lock = threading.Lock()
-    target_order = sqlite3.connect(path).execute(
-        "SELECT id FROM orders ORDER BY id LIMIT 1"
-    ).fetchone()[0]
+    target_conn = sqlite3.connect(path)
+    try:
+        target_order = target_conn.execute(
+            "SELECT id FROM orders ORDER BY id LIMIT 1"
+        ).fetchone()[0]
+    finally:
+        target_conn.close()
 
     def confirm(index):
         conn = sqlite3.connect(path, timeout=10, isolation_level=None)
