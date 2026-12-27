@@ -429,3 +429,46 @@ test('admin webhook event inspection is authenticated, bounded, and redacts raw 
   assert.equal(invalidStatus.status, 400);
   sqlite.close();
 });
+
+test('unmatched delivery status is quarantined instead of marked processed', async () => {
+  const { env, sqlite } = createWebhookHarness();
+  enableUnsignedTestMode(env);
+  const payload = {
+    object: 'whatsapp_business_account',
+    entry: [{
+      id: 'entry-status',
+      changes: [{
+        field: 'messages',
+        value: {
+          statuses: [{
+            id: 'wamid.not-yet-known',
+            status: 'delivered',
+            timestamp: '1790000000',
+            recipient_id: '201000000000',
+          }],
+        },
+      }],
+    }],
+  };
+  const request = () => webhookRequest(payload);
+
+  const first = await worker.fetch(request(), env);
+  const event = sqlite.prepare(
+    'SELECT status, event_type FROM message_events WHERE provider_event_id = ?',
+  ).get('status:wamid.not-yet-known:delivered');
+
+  assert.equal(first.status, 500);
+  assert.equal(event.status, 'FAILED');
+  assert.equal(event.event_type, 'status.delivered');
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_RECEIVED'").get().count, 1);
+
+  const replay = await worker.fetch(request(), env);
+  const replayBody = await replay.json();
+  assert.equal(replay.status, 200);
+  assert.equal(replayBody.quarantined, true);
+  assert.equal(replayBody.status, 'FAILED');
+  assert.equal(sqlite.prepare(
+    "SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'WEBHOOK_RECEIVED'",
+  ).get().count, 1);
+  sqlite.close();
+});
