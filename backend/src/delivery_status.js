@@ -8,9 +8,10 @@ export function normalizeDeliveryStatus(status) {
   if (!DELIVERY_STATUSES.has(value)) return null;
   const rawTimestamp = status.timestamp;
   const numericTimestamp = rawTimestamp === undefined || rawTimestamp === null ? null : Number(rawTimestamp);
-  const timestamp = numericTimestamp === null || !Number.isFinite(numericTimestamp)
+  const date = numericTimestamp === null || !Number.isFinite(numericTimestamp)
     ? null
-    : new Date(numericTimestamp * 1000).toISOString();
+    : new Date(numericTimestamp * 1000);
+  const timestamp = date && Number.isFinite(date.getTime()) ? date.toISOString() : null;
   const error = status.errors?.[0];
   const errorCode = error?.code === undefined || error?.code === null ? null : String(error.code);
   const errorMessage = error?.title || error?.message || null;
