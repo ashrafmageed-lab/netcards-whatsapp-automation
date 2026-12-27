@@ -85,6 +85,7 @@ export async function listDueOutboundTextMessageIds(
     FROM outbound_messages m
     JOIN customers c ON c.provider_user_id = m.recipient_provider_user_id
     WHERE m.kind = 'CUSTOMER_TEXT'
+      AND (m.order_id IS NOT NULL OR m.body IS NOT NULL)
       AND (m.order_id IS NULL OR ? = 1)
       AND c.last_seen_at IS NOT NULL AND c.last_seen_at >= ?
       AND m.delivery_uncertain = 0
