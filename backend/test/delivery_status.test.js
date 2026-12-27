@@ -51,6 +51,8 @@ test('normalizes a bounded provider failure and ignores unsupported statuses', (
   assert.equal(failed.errorMessage, 'Message undeliverable');
   assert.equal(normalizeDeliveryStatus({ id: 'wamid.outbound-2', status: 'held' }), null);
   assert.equal(normalizeDeliveryStatus({ id: 'wamid.outbound-2', status: 'failed', timestamp: 'bad' }).timestamp, null);
+  assert.doesNotThrow(() => normalizeDeliveryStatus({ id: 'wamid.outbound-2', status: 'failed', timestamp: '9999999999999' }));
+  assert.equal(normalizeDeliveryStatus({ id: 'wamid.outbound-2', status: 'failed', timestamp: '9999999999999' }).timestamp, null);
 });
 
 test('normalizes status webhooks with provider message id and delivery details', async () => {
