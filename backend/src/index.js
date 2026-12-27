@@ -96,7 +96,13 @@ async function processSingleWebhookEvent(event, rawBody, env, timestamp) {
     ).run();
 
     let delivery = null;
-    if (event.deliveryStatus) delivery = await applyDeliveryStatus(event, env, timestamp);
+    if (event.deliveryStatus) {
+      delivery = await applyDeliveryStatus(event, env, timestamp);
+      if (delivery.kind === 'not_found') {
+        // Do not mark an unmatched provider status as processed; retain it in quarantine for investigation.
+        throw new Error('delivery_status_target_not_found');
+      }
+    }
 
     const completed = await env.DB.prepare(`
       UPDATE message_events
