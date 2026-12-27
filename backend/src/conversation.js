@@ -57,5 +57,5 @@ export function paymentMenu() {
 }
 
 export function confirmationMessage(category, paymentMethod) {
-  return `تم تسجيل اختيارك مبدئيًا: ${category.name} — وسيلة الدفع: ${paymentMethod}. لم يتم صرف كارت أو تأكيد الدفع في هذه المرحلة.`;
+  return `تم تسجيل اختيارك: ${category.name} — وسيلة الدفع: ${paymentMethod}. سيتم حجز الكارت وصرفه تلقائيًا دون انتظار موافقة الإدارة. اختيار وسيلة الدفع إقرار منك وليس إثباتًا لتحصيل المبلغ.`;
 }
