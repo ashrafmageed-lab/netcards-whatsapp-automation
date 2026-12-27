@@ -3,8 +3,9 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).parents[1]
-with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
-    conn = sqlite3.connect(db_file.name)
+with tempfile.TemporaryDirectory() as temp_dir:
+    path = Path(temp_dir) / 'test.sqlite'
+    conn = sqlite3.connect(path)
     for name in ('0001_initial.sql', '0002_conversation_sessions.sql', '0003_outbound_delivery_queue.sql', '0004_ambiguous_delivery_quarantine.sql'):
         conn.executescript((ROOT / 'migrations' / name).read_text())
     conn.execute("INSERT INTO categories(id, name, created_at, updated_at) VALUES ('daily', 'Daily', '2026-01-01', '2026-01-01')")
