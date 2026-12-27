@@ -8,8 +8,8 @@ ROOT = Path(__file__).parents[1]
 SCHEMA = (ROOT / 'migrations/0001_initial.sql').read_text()
 MIGRATION = (ROOT / 'migrations/0002_conversation_sessions.sql').read_text()
 
-with tempfile.NamedTemporaryFile(suffix='.sqlite') as db_file:
-    path = db_file.name
+with tempfile.TemporaryDirectory() as temp_dir:
+    path = str(Path(temp_dir) / 'test.sqlite')
     setup = sqlite3.connect(path)
     setup.executescript(SCHEMA)
     setup.executescript(MIGRATION)
