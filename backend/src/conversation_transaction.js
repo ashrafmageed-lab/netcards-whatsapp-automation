@@ -92,7 +92,11 @@ async function loadContext(event, env) {
     WHERE c.provider_user_id = ?
   `).bind(event.providerUserId).first();
   if (!row || row.state === null || row.state === undefined) return { session: null, revision: 0 };
-  return { session: row, revision: Number(row.revision ?? 0) };
+  return {
+    session: row,
+    revision: Number(row.revision ?? 0),
+    lastEventId: row.last_event_id ?? null,
+  };
 }
 
 async function planConversation(event, env, timestamp, context) {
