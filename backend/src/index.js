@@ -410,6 +410,14 @@ async function recoverFailedConversationEvent(request, env) {
           AND entity_id = message_events.provider_event_id
       )
       AND NOT EXISTS (
+        SELECT 1 FROM message_events later_event
+        JOIN customers c ON c.provider_user_id = ?
+        WHERE later_event.conversation_customer_id = c.id
+          AND later_event.conversation_required = 1
+          AND later_event.status = 'PROCESSED'
+          AND later_event.id > message_events.id
+      )
+      AND NOT EXISTS (
         SELECT 1
         FROM conversation_sessions s
         JOIN customers c ON c.id = s.customer_id
@@ -423,7 +431,7 @@ async function recoverFailedConversationEvent(request, env) {
             )
           )
       )
-  `).bind(token, leaseExpiresAt, timestamp, providerEventId, event.providerUserId).run();
+  `).bind(token, leaseExpiresAt, timestamp, providerEventId, event.providerUserId, event.providerUserId).run();
 
   if (Number(claimed?.meta?.changes ?? 0) !== 1) {
     return json({ error: 'event_recovery_preconditions_failed' }, 409);
