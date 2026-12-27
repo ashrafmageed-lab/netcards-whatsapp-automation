@@ -339,6 +339,106 @@ async function operationsWebhookEvents(request, env) {
   return json({ events: result.results ?? [], limit });
 }
 
+
+async function reconcileQuarantinedDeliveryStatus(request, env) {
+  if (!requireAdmin(request, env)) return unauthorized();
+
+  let input;
+  try {
+    input = await request.json();
+  } catch {
+    return json({ error: 'invalid_json' }, 400);
+  }
+  const providerEventId = typeof input?.providerEventId === 'string'
+    ? input.providerEventId.trim()
+    : '';
+  if (!providerEventId || providerEventId.length > 512) {
+    return json({ error: 'invalid_provider_event_id' }, 400);
+  }
+
+  const stored = await env.DB.prepare(`
+    SELECT provider_event_id, event_type, status, payload_json
+    FROM message_events
+    WHERE provider_event_id = ?
+  `).bind(providerEventId).first();
+  if (!stored) return json({ error: 'event_not_found' }, 404);
+  if (stored.status !== 'FAILED' || !String(stored.event_type).startsWith('status.')) {
+    return json({ error: 'event_not_reconcilable' }, 409);
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(stored.payload_json);
+  } catch {
+    return json({ error: 'stored_event_payload_invalid' }, 409);
+  }
+  const events = await normalizeWebhookEvents(payload);
+  const event = events.find((candidate) => candidate.providerEventId === providerEventId);
+  const delivery = event?.deliveryStatus;
+  if (!delivery || event.eventType !== stored.event_type) {
+    return json({ error: 'delivery_status_event_mismatch' }, 409);
+  }
+
+  const outbound = await env.DB.prepare(`
+    SELECT id FROM outbound_messages WHERE provider_message_id = ?
+  `).bind(delivery.providerMessageId).first();
+  if (!outbound) return json({ error: 'outbound_message_not_found' }, 409);
+
+  const timestamp = now();
+  const lastError = delivery.status === 'FAILED'
+    ? [delivery.errorCode, delivery.errorMessage].filter(Boolean).join(': ').slice(0, 1000) || 'provider_delivery_failed'
+    : null;
+
+  // One D1 batch fences concurrent reconciliation and never sends outbound messages.
+  const results = await env.DB.batch([
+    env.DB.prepare(`
+      UPDATE outbound_messages
+      SET status = CASE
+          WHEN ? = 'READ' THEN 'READ'
+          WHEN ? = 'DELIVERED' AND status <> 'READ' THEN 'DELIVERED'
+          WHEN ? = 'SENT' AND status NOT IN ('DELIVERED', 'READ') THEN 'SENT'
+          WHEN ? = 'FAILED' AND status NOT IN ('DELIVERED', 'READ') THEN 'FAILED'
+          ELSE status
+        END,
+        last_error = CASE WHEN ? = 'FAILED' THEN ? ELSE last_error END,
+        updated_at = ?
+      WHERE provider_message_id = ?
+        AND EXISTS (SELECT 1 FROM message_events WHERE provider_event_id = ? AND status = 'FAILED')
+    `).bind(
+      delivery.status, delivery.status, delivery.status, delivery.status,
+      delivery.status, lastError, timestamp, delivery.providerMessageId, providerEventId,
+    ),
+    env.DB.prepare(`
+      UPDATE message_events
+      SET status = 'PROCESSED', processed_at = ?,
+          processing_token = NULL, processing_lease_expires_at = NULL
+      WHERE provider_event_id = ? AND status = 'FAILED'
+        AND EXISTS (SELECT 1 FROM outbound_messages WHERE provider_message_id = ?)
+    `).bind(timestamp, providerEventId, delivery.providerMessageId),
+    env.DB.prepare(`
+      INSERT INTO audit_logs(actor_type, actor_id, action, entity_type, entity_id, details_json, created_at)
+      SELECT 'ADMIN', NULL, 'WEBHOOK_DELIVERY_STATUS_RECONCILED', 'MESSAGE_EVENT', ?, ?, ?
+      WHERE EXISTS (SELECT 1 FROM message_events WHERE provider_event_id = ? AND status = 'PROCESSED')
+        AND NOT EXISTS (
+          SELECT 1 FROM audit_logs
+          WHERE action = 'WEBHOOK_DELIVERY_STATUS_RECONCILED' AND entity_id = ?
+        )
+    `).bind(
+      providerEventId,
+      JSON.stringify({ providerMessageId: delivery.providerMessageId, status: delivery.status }),
+      timestamp, providerEventId, providerEventId,
+    ),
+  ]);
+
+  if (Number(results?.[1]?.meta?.changes ?? 0) !== 1) {
+    return json({ error: 'event_already_reconciled' }, 409);
+  }
+  return json({
+    ok: true, reconciled: true, providerEventId,
+    providerMessageId: delivery.providerMessageId, status: delivery.status, resent: false,
+  });
+}
+
 const SCHEDULED_DISPATCH_LIMIT = 10;
 
 function hasActiveCardEncryptionKey(env) {
@@ -464,6 +564,9 @@ export default {
       }
       if (request.method === 'GET' && url.pathname === '/api/admin/webhooks/events') {
         return operationsWebhookEvents(request, env);
+      }
+      if (request.method === 'POST' && url.pathname === '/api/admin/webhooks/delivery-status/reconcile') {
+        return reconcileQuarantinedDeliveryStatus(request, env);
       }
       return json({ error: 'not found' }, 404);
     } catch (error) {
